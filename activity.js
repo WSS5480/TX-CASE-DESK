@@ -11,7 +11,7 @@ const KIND = { call: "Call", meeting: "Meeting", voicemail: "Voicemail", email: 
 const clip = (s, n) => { s = String(s || "").replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n - 1) + "…" : s; };
 const d10 = d => d ? (d instanceof Date ? d.toISOString() : String(d)).slice(0, 10) : "";
 const mdy = d => { const s = d10(d); return /^\d{4}-\d\d-\d\d$/.test(s) ? `${s.slice(5, 7)}/${s.slice(8, 10)}/${s.slice(0, 4)}` : s; };
-const AUD = ["case_team_added", "case_team_removed", "convo_edit", "convo_delete", "convo_restore", "case_close_override", "close_ready_dismissed", "document_shared", "document_deleted", "event_deleted", "task_deleted", "discovery_set_deleted", "link_made", "link_revoked"];
+const AUD = ["case_team_added", "case_team_removed", "convo_edit", "convo_delete", "convo_restore", "case_close_override", "close_ready_dismissed", "document_shared", "document_deleted", "event_deleted", "task_deleted", "discovery_set_deleted", "link_made", "link_revoked", "court_email_linked", "court_email_unlinked", "case_merged"];
 const SRC = "Court email or sync";   // a change no person made
 const OPEN = { trust: "money in trust", invoices: "unpaid invoices", unbilled: "unbilled time or expenses", dates: "open deadlines or dates", tasks: "open to-dos" };   // close-out items (closeout.js), named without amounts
 const hrs = m => (Math.round((+m || 0) / 6) / 10).toFixed(1) + " h";
@@ -29,7 +29,7 @@ async function build(user, caseId) {
     safe(q(`SELECT v.id, v.at, v.kind, v.with_name, v.direction, v.minutes, v.body, v.user_id, v.deleted_at, v.link_id, l.name AS link_name FROM case_convos v LEFT JOIN case_links l ON l.id=v.link_id
       WHERE v.case_id=$1 AND v.firm_id=$2 ${user.role === "admin" ? "" : "AND v.deleted_at IS NULL"} ORDER BY v.at DESC LIMIT 1000`, [id, F])),
     safe(q("SELECT id FROM case_convos WHERE case_id=$1 AND firm_id=$2 AND deleted_at IS NOT NULL", [id, F])),   // entries deleted now: their words and history stay with admins
-    safe(q(`SELECT id, subject, from_addr, received_at FROM inbound_emails WHERE firm_id=$2 AND dismissed_at IS NULL
+    safe(q(`SELECT id, subject, from_addr, received_at FROM inbound_emails WHERE firm_id=$2 AND dismissed_at IS NULL AND NOT ($3 = ANY(COALESCE(unlinked_case_ids,'{}')))
         AND ($3 = ANY(matched_case_ids) OR ($1 = ANY(causes) AND (lower(parsed->>'county') = lower($4) OR user_id=$5))) ORDER BY received_at DESC LIMIT 500`,
       [String(c.cause_no).toUpperCase(), F, id, c.county || "", user.id])),
     safe(q("SELECT id, name, shared, uploaded_by, created_at FROM documents WHERE case_id=$1 AND firm_id=$2 ORDER BY id DESC LIMIT 500", [id, F])),
@@ -97,6 +97,10 @@ async function build(user, caseId) {
     else if (a.action === "task_deleted") add("tasks", a.at, "Task deleted: " + clip(d.title, 160), "", by(a.user_id), null);
     else if (a.action === "link_made") add("changes", a.at, d.kind === "client" ? `Client page link made${d.name ? " for " + clip(d.name, 120) : ""}${d.replaced ? " (the old one was turned off)" : ""}` : `Co-counsel link made for ${clip(d.name || "—", 120)}`, d.kind === "client" ? "" : d.role ? clip(d.role, 60) : "", by(a.user_id), { sec: "people" });
     else if (a.action === "link_revoked" && !d.replaced_by) add("changes", a.at, d.kind === "client" ? `Client page link turned off${d.name ? " for " + clip(d.name, 120) : ""}` : `Co-counsel link turned off: ${clip(d.name || "—", 120)}`, d.why ? "Why: " + clip(d.why, 120) : "", by(a.user_id), { sec: "people" });
+    else if (a.action === "court_email_linked") add("court", a.at, d.created ? "New case made from a court email" : "Court email linked to this case", [clip(d.subject || "", 160), d.set_cause ? "Cause # set to " + d.cause_no : "", d.county_to ? `Moved from ${d.county_from} County to ${d.county_to} County` : "", d.moved ? "Moved from another case" : ""].filter(Boolean).join(" · "), by(a.user_id), d.email ? { email: +d.email } : null);
+    else if (a.action === "court_email_unlinked") add("court", a.at, "Court email moved to another case", [clip(d.subject || "", 160), d.to_label ? "Now on " + clip(d.to_label, 120) : ""].filter(Boolean).join(" · "), by(a.user_id), d.to ? { case: +d.to } : null);
+    else if (a.action === "case_merged") add("changes", a.at, d.dir === "out" ? `Merged into ${clip(d.label || "another case", 160)}` : `Case merged in: ${clip(d.label || "another case", 160)}`,
+      d.dir === "out" ? "Everything on this case moved there; this case was closed and kept as a record." : clip(d.summary || "", 300), by(a.user_id), d.other ? { case: +d.other } : null);
     else if (a.action === "discovery_set_deleted") add("discovery", a.at, "Discovery draft deleted" + (d.title ? ": " + clip(d.title, 160) : ""), "", by(a.user_id), null);
   }
   if (!audits.rows.some(a => a.action === "case_added") && c.created_at) add("changes", c.created_at, "Case added", "", SRC, null);

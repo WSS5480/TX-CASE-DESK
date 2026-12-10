@@ -110,6 +110,27 @@ async function attorneyIn(firmId, text) {
   return hits.length === 1 ? hits[0].id : null;
 }
 
+const noticeLine = (parsed, subject) => [parsed.filing_desc, parsed.filing_type && !parsed.filing_desc ? parsed.filing_type : null].filter(Boolean).join(" · ") || subject || "Court update";
+// A court notice about a case the firm has (r = { id, c: upper cause #, next_setting }): court-email alert, style / court if
+// empty, a disposition notice as the court status, and a changed next setting. Also used when an email is linked to a case
+// by hand (courtlink.js), so the case gets the same updates it would have had if it had matched when the email arrived.
+async function applyNotice(r, { parsed = {}, body = "", subject = "", from = "" }) {
+  const line = noticeLine(parsed, subject);
+  const i = body.toUpperCase().indexOf(r.c);
+  const excerpt = i >= 0 ? body.slice(Math.max(0, i - 60), i + 200).replace(/\s+/g, " ").trim() : "";
+  await q("UPDATE cases SET filing_alert=$2, filing_alert_at=now(), updated_at=now(), style=COALESCE(style,$3), court=COALESCE(court,$4) WHERE id=$1",
+    [r.id, `${line}${excerpt && !parsed.filing_desc ? " — " + excerpt : ""}`.slice(0, 600), parsed.style || null, parsed.court_name || null]);
+  // The clerk/court says the case is disposed (not an e-filing of a proposed judgment): record it as the court status, which flags the case for the firm admin to close out (it no longer closes by itself, Nov 20, 2026).
+  if ((r.c === parsed.cause_no || String(subject).toUpperCase().includes(r.c)) && !/efiletexas|tylertech|tylerhost/i.test(from)
+      && /notice of (final )?disposition|(this|the above[- ]?(styled|entitled|referenced|numbered)?) (case|cause) (has been|was|is) (finally )?(disposed|closed|dismissed)/i.test(subject + "\n" + body.slice(0, 4000))
+      && !/proposed|motion for/i.test(subject))
+    await q("UPDATE cases SET status='Disposed (court notice)', updated_at=now() WHERE id=$1 AND COALESCE(stage,'') <> 'Closed'", [r.id]);
+  if (parsed.next_setting && r.c === parsed.cause_no && parsed.next_setting !== r.next_setting) {
+    await q("INSERT INTO case_changes(case_id, field, old_value, new_value) VALUES($1,'next_setting',$2,$3)", [r.id, r.next_setting, parsed.next_setting]);
+    await q("UPDATE cases SET next_setting=$2, date_alert=$3, date_alert_at=now() WHERE id=$1", [r.id, parsed.next_setting, `${r.next_setting || "No setting"} → ${parsed.next_setting}`]);
+  }
+}
+
 // Shared pipeline for forwarded and connected-mailbox emails: store, match/create cases, raise alerts.
 // u = the attorney whose mailbox it came from, or { id: null, firm_id, shared: true } for the firm's shared court inbox.
 async function processEmail(u, { from = "", subject = "", text, html, ext_id = null, source = "forward", received = null }) {
@@ -142,11 +163,12 @@ async function processEmail(u, { from = "", subject = "", text, html, ext_id = n
     if (dup.rowCount) return { duplicate: true };
   }
 
-  let matched = [], created = [], owner = shared ? null : u.id, routed = shared ? null : undefined;
+  let matched = [], created = [], owner = shared ? null : u.id, routed = shared ? null : undefined; const suggest = [];
   if (causes.length) {
-    const m = await q(`SELECT c.id, c.user_id, upper(c.cause_no) c, c.county, c.next_setting, c.watch_dates,
+    // a case merged into another (courtlink.js) sends its notices on to the case it went into
+    const m = await q(`SELECT COALESCE(t.id, c.id) id, COALESCE(t.user_id, c.user_id) user_id, upper(c.cause_no) c, c.county, COALESCE(t.next_setting, c.next_setting) next_setting, COALESCE(t.watch_dates, c.watch_dates) watch_dates,
       coalesce(u.active, false) AND u.role IN ('admin','partner','manager','attorney') AS owner_active   -- notices only go to active attorneys
-      FROM cases c LEFT JOIN users u ON u.id=c.user_id WHERE c.firm_id=$1 AND upper(c.cause_no) = ANY($2)`, [u.firm_id, causes]);
+      FROM cases c LEFT JOIN cases t ON c.merged_into IS NOT NULL AND t.id=tcd_merged_target(c.id) AND t.firm_id=c.firm_id LEFT JOIN users u ON u.id=COALESCE(t.user_id, c.user_id) WHERE c.firm_id=$1 AND upper(c.cause_no) = ANY($2)`, [u.firm_id, causes]);
     // The same cause number can exist in two counties. Only then does the county matter: keep the case in the county the
     // notice names (when one matches); if it's still unclear, a personal mailbox keeps only its own cases and the shared
     // inbox leaves it for someone to assign. A county read from the body is never used to drop the only match.
@@ -165,9 +187,24 @@ async function processEmail(u, { from = "", subject = "", text, html, ext_id = n
     if (shared && m.rows.length) { const main = m.rows.find(r => r.c === parsed.cause_no && r.owner_active) || m.rows.find(r => r.owner_active); if (main) { owner = main.user_id; routed = "case"; } }
     // New case from a court notice: create it, marked Tracked (it shows under Tracked cases; any Texas county is allowed).
     // From the shared inbox, only when the notice names exactly one of the firm's attorneys — otherwise it waits to be assigned.
-    if (parsed.cause_no && kind === "research_alert" && !existing.some(r => r.c === parsed.cause_no) && parsed.county) {   // never a second case with the same cause #
+    // Match before create (owner decision Dec 9, 2026): when the notice's names look like one of the attorney's cases that has no
+    // court cause # yet (added before filing, PRE-…), no case is created; the attorney decides on Today (courtlink.js).
+    if (parsed.cause_no && kind === "research_alert" && !existing.some(r => r.c === parsed.cause_no)) {   // never a second case with the same cause #
       let who = u.id;
-      if (shared) { who = await attorneyIn(u.firm_id, subject + "\n" + body); if (who && !owner) { owner = who; routed = "attorney"; } }
+      if (shared) who = await attorneyIn(u.firm_id, subject + "\n" + body);
+      const cl = require("./courtlink");
+      const decider = shared ? who || null : u.id;
+      // this decider already said "Not a case email" for this cause #: the email just goes to Mail (no question, no case)
+      const said = await cl.dismissedFor(u.firm_id, parsed.cause_no, decider);
+      const waiting = !said && await cl.pendingFor(u.firm_id, parsed.cause_no, decider);   // this decider's question on this cause # is already waiting: this email joins it
+      const cands = said || waiting ? [] : await cl.candidates(u.firm_id, decider, { cause_no: parsed.cause_no, county: parsed.county, style: parsed.style });
+      if (said) { if (shared && who && !owner) { owner = who; routed = "attorney"; } who = null; }
+      else if (waiting || cands.length) {
+        if (shared && who && !owner) { owner = who; routed = "attorney"; }
+        if (!waiting) suggest.push({ who: decider, notice: { cause_no: parsed.cause_no, county: parsed.county || null, court: parsed.court_name || parsed.court || null, style: parsed.style || null, next_setting: parsed.next_setting || null }, cands });
+        who = null;   // nothing created
+      } else if (!parsed.county) who = null;   // as before: a new case needs the county
+      else if (shared && who && !owner) { owner = who; routed = "attorney"; }
       if (who) {
         const ins = await q(`INSERT INTO cases(firm_id,user_id,county,cause_no,court,style,status,next_setting,source,tracked,watch_dates)
           VALUES($1,$2,$3,$4,$5,$6,'Active',$7,'email',true,true) ON CONFLICT DO NOTHING RETURNING id, user_id, upper(cause_no) c, next_setting, watch_dates`,
@@ -175,23 +212,10 @@ async function processEmail(u, { from = "", subject = "", text, html, ext_id = n
         if (ins.rows[0]) { created.push(ins.rows[0].id); m.rows.push({ ...ins.rows[0], fresh: true }); require("./practice").onCaseCreated({ ...ins.rows[0], firm_id: u.firm_id, user_id: who }, who).catch(() => {}); }
       }
     }
-    const line = [parsed.filing_desc, parsed.filing_type && !parsed.filing_desc ? parsed.filing_type : null].filter(Boolean).join(" · ") || subject || "Court update";
     for (const r of m.rows) {
       matched.push(r.id);
-      if (r.fresh) { await q("UPDATE cases SET filing_alert=$2, filing_alert_at=now() WHERE id=$1", [r.id, `New case added from court email: ${line}`.slice(0, 600)]); continue; }
-      const i = body.toUpperCase().indexOf(r.c);
-      const excerpt = i >= 0 ? body.slice(Math.max(0, i - 60), i + 200).replace(/\s+/g, " ").trim() : "";
-      await q("UPDATE cases SET filing_alert=$2, filing_alert_at=now(), updated_at=now(), style=COALESCE(style,$3), court=COALESCE(court,$4) WHERE id=$1",
-        [r.id, `${line}${excerpt && !parsed.filing_desc ? " — " + excerpt : ""}`.slice(0, 600), parsed.style || null, parsed.court_name || null]);
-      // The clerk/court says the case is disposed (not an e-filing of a proposed judgment): record it as the court status, which flags the case for the firm admin to close out (it no longer closes by itself, Nov 20, 2026).
-      if ((r.c === parsed.cause_no || String(subject).toUpperCase().includes(r.c)) && !/efiletexas|tylertech|tylerhost/i.test(from)
-          && /notice of (final )?disposition|(this|the above[- ]?(styled|entitled|referenced|numbered)?) (case|cause) (has been|was|is) (finally )?(disposed|closed|dismissed)/i.test(subject + "\n" + body.slice(0, 4000))
-          && !/proposed|motion for/i.test(subject))
-        await q("UPDATE cases SET status='Disposed (court notice)', updated_at=now() WHERE id=$1 AND COALESCE(stage,'') <> 'Closed'", [r.id]);
-      if (parsed.next_setting && r.c === parsed.cause_no && parsed.next_setting !== r.next_setting) {
-        await q("INSERT INTO case_changes(case_id, field, old_value, new_value) VALUES($1,'next_setting',$2,$3)", [r.id, r.next_setting, parsed.next_setting]);
-        await q("UPDATE cases SET next_setting=$2, date_alert=$3, date_alert_at=now() WHERE id=$1", [r.id, parsed.next_setting, `${r.next_setting || "No setting"} → ${parsed.next_setting}`]);
-      }
+      if (r.fresh) { await q("UPDATE cases SET filing_alert=$2, filing_alert_at=now() WHERE id=$1", [r.id, `New case added from court email: ${noticeLine(parsed, subject)}`.slice(0, 600)]); continue; }
+      await applyNotice(r, { parsed, body, subject, from });
     }
   }
   // the attorney already got this exact email in their own connected mailbox — the case is updated, don't list it twice
@@ -199,7 +223,8 @@ async function processEmail(u, { from = "", subject = "", text, html, ext_id = n
   // list it once. Outlook and Gmail give each copy its own id, so a copy also counts as the same email when the sender
   // and subject match within 10 minutes. The second copy is kept as a hidden marker so later syncs skip it.
   // court settings tables (docket reminders): hearings on the calendar, next court dates, missing cases — before the email is saved so its case links are stored
-  if (kind === "research_alert") { try { const st = await applySettings({ ...u, id: shared ? owner : u.id }, { from, subject, html, body }); for (const id of st.caseIds || []) if (!matched.includes(id)) matched.push(id); } catch (e) { console.warn("[inbound] settings table:", e.message); } }
+  if (kind === "research_alert") { try { const st = await applySettings({ ...u, id: shared ? owner : u.id }, { from, subject, html, body }); for (const id of st.caseIds || []) if (!matched.includes(id)) matched.push(id);
+    for (const p of st.suggest || []) if (!suggest.some(x => x.notice.cause_no === p.notice.cause_no)) suggest.push(p); } catch (e) { console.warn("[inbound] settings table:", e.message); } }
   const fromAddr = String(from).slice(0, 200);
   let dupe = false;
   if (shared && owner && ext_id && (await q("SELECT 1 FROM inbound_emails WHERE user_id=$1 AND ext_id=$2", [owner, ext_id])).rowCount) dupe = true;
@@ -222,14 +247,17 @@ async function processEmail(u, { from = "", subject = "", text, html, ext_id = n
         await q("UPDATE inbound_emails SET dismissed_at=now(), routed='duplicate', user_id=$2 WHERE id=$1 AND user_id IS NULL", [t.rows[0].id, u.id]);  // it was waiting to be assigned — this attorney already has it
     }
   }
-  await q(`INSERT INTO inbound_emails(user_id, firm_id, from_addr, subject, body, kind, causes, matched_case_ids, confirm_code, html, ext_id, source, parsed, received_at, shared, routed, dismissed_at)
-           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,COALESCE($14,now()),$15,$16,$17) ON CONFLICT DO NOTHING`,
+  const saved = await q(`INSERT INTO inbound_emails(user_id, firm_id, from_addr, subject, body, kind, causes, matched_case_ids, confirm_code, html, ext_id, source, parsed, received_at, shared, routed, dismissed_at)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,COALESCE($14,now()),$15,$16,$17) ON CONFLICT DO NOTHING RETURNING id`,
     [owner, u.firm_id, fromAddr, subject, body, kind, causes, matched, confirm, String(html || "").slice(0, 400000) || null, extKey, source, parsed, received, shared, dupe ? "duplicate" : (routed || null), dupe ? new Date() : null]);
+  // "Is this one of your cases?" — waits on Today for the attorney (courtlink.js); a hidden duplicate copy never asks twice
+  const suggested = [];
+  if (!dupe && saved.rows[0]) for (const sg of suggest) { const id = await require("./courtlink").suggestFor(u.firm_id, sg.who, saved.rows[0].id, sg.notice, sg.cands).catch(e => { console.warn("[inbound] suggestion:", e.message); return null; }); if (id) suggested.push(id); }
   if (dupe) { console.log(`[inbound] ${shared ? "shared" : "user " + u.id} copy already listed — kept hidden: "${subject.slice(0, 80)}"`); return { duplicate: true, matched, created }; }
   await q("INSERT INTO audit_log(user_id, firm_id, action, detail) VALUES($1,$2,'email_alert',$3)", [owner, u.firm_id, { source, kind, subject, causes: causes.length, matched: matched.length, created: created.length, ...(shared ? { shared: true, routed: routed || "unassigned" } : {}) }]);
   if (kind === "research_alert" && causes.length && !matched.length && !created.length) console.log(`[inbound] no case filed: cause ${parsed.cause_no || "?"} county ${parsed.county || "?"} court ${(parsed.court_name || parsed.court || "?").slice(0, 60)} (counties picked ${(u.counties || []).length})`);
   console.log(`[inbound] ${shared ? `firm ${u.firm_id} shared inbox → ${owner ? "user " + owner + " (" + routed + ")" : "needs assigning"}` : "user " + u.id} ${source} kind=${kind} causes=${causes.length} matched=${matched.length} created=${created.length} subject="${subject.slice(0, 80)}"`);
-  return { ok: true, kind, causes, matched, created, owner, routed };
+  return { ok: true, kind, causes, matched, created, owner, routed, suggested };
 }
 
 // Rule-based summary (no AI): what kind of email, which cases, dates/times, the key lines, and links.
@@ -289,7 +317,7 @@ function parseSettingsTable(html) {
 }
 const countyFromSender = from => { const m = String(from || "").toLowerCase().match(/@(?:[a-z0-9-]+\.)*co\.([a-z-]+)\.tx\.us\b/); if (!m) return null;
   const n = m[1].replace(/-/g, " ").replace(/\b\w/g, x => x.toUpperCase()); return COUNTIES.includes(n) ? n : null; };
-async function applySettings(u, { from, subject, html, body }) {
+async function applySettings(u, { from, subject, html, body }, { noCreate = false } = {}) {
   const dom = (String(from || "").toLowerCase().match(/@([a-z0-9.-]+)/) || [])[1] || "";
   if (!/(\.tx\.us|(^|\.)txcourts\.gov)$/.test(dom)) return { settings: 0 };                    // only the court's / clerk's own addresses
   const rows = parseSettingsTable(html).filter(r => causesIn(r.cause).length);   // a real cause number, not an invoice or file number
@@ -297,12 +325,18 @@ async function applySettings(u, { from, subject, html, body }) {
   const lawyer = u.id && !u.shared && ((await q("SELECT role FROM users WHERE id=$1", [u.id])).rows[0] || {}).role !== "paralegal";
   const county = countyFromSender(from) || countyIn(subject + "\n" + String(body || "").slice(0, 3000)) || (u.counties && u.counties.length === 1 ? u.counties[0] : null);
   const today = new Date().toLocaleDateString("en-CA", { timeZone: "America/Chicago" });
-  let added = 0, created = 0; const caseIds = [];
+  let added = 0, created = 0; const caseIds = [], suggest = [];
   for (const r of rows) {
-    let c = (await q(`SELECT id, user_id, next_setting FROM cases WHERE firm_id=$1 AND upper(cause_no)=$2 ${county ? "AND county=$3" : ""} ORDER BY id LIMIT 2`, county ? [u.firm_id, r.cause, county] : [u.firm_id, r.cause])).rows;
+    let c = (await q(`SELECT COALESCE(t.id, x.id) id, COALESCE(t.user_id, x.user_id) user_id, COALESCE(t.next_setting, x.next_setting) next_setting FROM cases x LEFT JOIN cases t ON x.merged_into IS NOT NULL AND t.id=tcd_merged_target(x.id) AND t.firm_id=x.firm_id
+      WHERE x.firm_id=$1 AND upper(x.cause_no)=$2 ${county ? "AND x.county=$3" : ""} ORDER BY x.id LIMIT 2`, county ? [u.firm_id, r.cause, county] : [u.firm_id, r.cause])).rows;   // a merged case's settings go to the case it went into
     if (c.length > 1 && !u.shared) c = c.filter(x => x.user_id === u.id);
     let cs = c.length === 1 ? c[0] : null;                        // the same cause # in two of your counties and no way to tell: skipped
-    if (!cs && !c.length && county && lawyer) {                   // addressed to this attorney by the clerk: add the case (never a paralegal's)
+    if (!cs && !c.length && county && lawyer && !noCreate) {      // addressed to this attorney by the clerk: add the case (never a paralegal's)
+      // match before create (Dec 9, 2026): it looks like one of this attorney's cases added before filing → ask on Today instead
+      const cl = require("./courtlink");
+      if (await cl.pendingFor(u.firm_id, r.cause, u.id) || await cl.dismissedFor(u.firm_id, r.cause, u.id)) continue;
+      const cands = await cl.candidates(u.firm_id, u.id, { cause_no: r.cause, county, style: r.style });
+      if (cands.length) { suggest.push({ who: u.id, notice: { cause_no: r.cause, county, court: r.court || null, style: r.style || null, next_setting: null }, cands }); continue; }
       const ins = await q(`INSERT INTO cases(firm_id,user_id,county,cause_no,court,style,status,source,tracked,watch_dates) VALUES($1,$2,$3,$4,$5,$6,'Active','email',true,true)
         ON CONFLICT DO NOTHING RETURNING id, user_id, next_setting`, [u.firm_id, u.id, county, r.cause, r.court, r.style]);
       if (ins.rows[0]) { cs = ins.rows[0]; created++; require("./practice").onCaseCreated({ ...ins.rows[0], firm_id: u.firm_id, county, cause_no: r.cause }, u.id).catch(() => {}); }
@@ -331,7 +365,7 @@ async function applySettings(u, { from, subject, html, body }) {
     }
   }
   if (added || created) console.log(`[inbound] settings table: ${rows.length} row(s), ${added} hearing(s) added to calendars, ${created} case(s) added`);
-  return { settings: rows.length, added, created, caseIds };
+  return { settings: rows.length, added, created, caseIds, suggest };
 }
 // once: court settings emails already saved before this existed
 async function backfillSettings() {
@@ -350,4 +384,4 @@ async function backfillSettings() {
   if (seen) console.log(`[inbound] settings backfill: ${seen} saved court email(s), ${n} hearing(s) added`);
 }
 
-module.exports = { parseSettingsTable, applySettings, backfillSettings, processEmail, parseNotice, summarize, handle, tokenFor, addressFor, causesIn, countyIn, attorneyIn };
+module.exports = { applyNotice, noticeLine, parseSettingsTable, applySettings, backfillSettings, processEmail, parseNotice, summarize, handle, tokenFor, addressFor, causesIn, countyIn, attorneyIn };

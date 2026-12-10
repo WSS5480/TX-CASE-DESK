@@ -146,7 +146,7 @@ a.link{color:var(--acc);font-weight:600;cursor:pointer;text-decoration:underline
 .stat{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums}
 hr{border:0;border-top:1px solid var(--line);margin:12px 0}
 .optext{white-space:pre-wrap;font-family:var(--serif);font-size:16px;line-height:1.65;max-height:70vh;overflow-y:auto;border:1px solid var(--line);border-radius:8px;padding:14px;background:#fdfcf9}
-.toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);width:max-content;max-width:min(90vw,560px) !important;background:var(--navy);color:#fff;padding:11px 18px;border-radius:10px;font-size:14px;display:none;z-index:60;max-width:90vw;box-shadow:0 8px 24px rgba(23,34,59,.25)}
+.toast{pointer-events:none;position:fixed;bottom:24px;left:50%;transform:translateX(-50%);width:max-content;max-width:min(90vw,560px) !important;background:var(--navy);color:#fff;padding:11px 18px;border-radius:10px;font-size:14px;display:none;z-index:60;max-width:90vw;box-shadow:0 8px 24px rgba(23,34,59,.25)}
 .qr{display:block;margin:10px auto;width:200px;height:200px}
 .secret{font-family:ui-monospace,Menlo,Consolas,monospace;word-break:break-all;background:var(--chip);padding:6px 8px;border-radius:6px;font-size:13px}
 details,section,.card{scroll-margin-top:84px}
@@ -363,7 +363,9 @@ body.out .ttl{display:flex!important}body.out .ttl .mark{display:inline-flex!imp
   body.timing main{padding-bottom:calc(var(--tabs) + 80px + var(--safe))}
   .tabs{display:grid}
   body.timing .tbar{display:flex}
-  .toast{bottom:calc(var(--tabs) + 14px + var(--safe))}body.timing .toast{bottom:calc(var(--tabs) + 70px + var(--safe))}
+  /* phones (Dec 9 review): the toast sits over the top bar, never over the page's buttons near the tab bar, and taps pass through it */
+  .toast{top:calc(8px + env(safe-area-inset-top,0px));bottom:auto;left:10px;transform:none;width:auto;min-height:42px;box-sizing:border-box;max-width:calc(100vw - 172px) !important;padding:8px 12px;font-size:13px;line-height:1.3}   /* over the app name, left of the top-bar buttons */
+  body.timing .toast{bottom:auto}
   input,select,textarea{font-size:16px}
   .sheet{top:auto;right:0;left:0;bottom:0;width:auto;border-radius:18px 18px 0 0;padding:18px 16px calc(18px + var(--safe));max-height:85vh}
   h1.pt{font-size:26px}
@@ -729,6 +731,33 @@ body.ason .wrap{padding-right:400px}
   body.ason .wrap{padding-right:0}
   body.ason{overflow:hidden}
 }
+/* Court emails for a case added before filing (Dec 9, 2026): Today question, case picker, case-page banner, merge */
+.clrow{padding:14px 18px;border-top:1px solid var(--line2);min-width:0}
+.clrow:first-of-type{border-top:0}
+.clrow p{margin:0 0 4px;overflow-wrap:anywhere}
+.clrow .mute{overflow-wrap:anywhere}
+.clprev{margin:6px 0 0;font-size:13.5px;color:var(--ink2);overflow-wrap:anywhere}
+.clbtns{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.clbtns .btn{min-height:44px;white-space:normal;text-align:left;height:auto;padding-top:6px;padding-bottom:6px;max-width:100%;overflow-wrap:anywhere}
+.cllk{display:inline-flex;align-items:center;min-height:44px;padding:0 4px;background:none;border:0;color:var(--acc);font:inherit;font-weight:600;cursor:pointer;text-decoration:underline}
+.pkres{display:flex;flex-direction:column;gap:6px;margin-top:8px}   /* the sheet scrolls, not the list inside it */
+.pkres button{flex:none;display:block;width:100%;text-align:left;min-height:44px;padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card,#fff);color:var(--ink);font:inherit;cursor:pointer;white-space:normal;overflow-wrap:anywhere}
+.pkres button b{display:block;font-weight:600}
+.pkres button small{display:block;color:var(--mute);font-size:12.5px}
+.pkres button[aria-pressed=true]{border-color:var(--acc);box-shadow:0 0 0 2px var(--acc) inset}
+.pkh{font-size:12px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--mute);margin:10px 0 0}
+.linkb{margin:8px 0 0;padding:10px 12px;border-radius:8px;background:var(--navy-t,#e8eefc);color:var(--ink);font-size:14px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between}
+.linkb>span{min-width:0;flex:1 1 220px;overflow-wrap:anywhere}
+.linkb .btn{min-height:44px}
+.lblist{margin:8px 0 0;display:flex;flex-direction:column;gap:8px}
+.lbit{padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card,#fff);min-width:0;overflow-wrap:anywhere}
+.lbit .clbtns{margin-top:6px}
+.mgsum{margin:8px 0;padding:0 0 0 18px}
+.mgsum li{margin:2px 0}
+.mgbtns{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.mgbtns .btn{min-height:44px;flex:1 1 140px}
+.emcase{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
+.emcase .btn{min-height:44px}
 </style>
 </head>
 <body class="out">

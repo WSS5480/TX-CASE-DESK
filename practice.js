@@ -11,6 +11,7 @@ const { COUNTIES } = require("./counties");
 
 const APP = () => (process.env.APP_URL || "https://tx-case-desk.onrender.com").replace(/\/$/, "");
 const tok = () => crypto.randomBytes(18).toString("base64url");
+const MERGED = { error: "This case was merged into another case. Open that case to add dates, tasks, time or drafts.", code: "MERGED" };   // courtlink.js merge (Dec 9, 2026)
 const money = n => Math.round(Number(n || 0) * 100) / 100;
 const usd = n => "$" + money(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -141,7 +142,7 @@ function mount(app, { requireAuth, requireAdmin, wrap, audit }) {
   R.post("/events", requireAuth, wrap(async (req, res) => {
     const e = cleanEvent(req.body || {});
     if (!e.title || !e.on_date) return res.status(400).json({ error: "Title and date are required." });
-    if (req.body.case_id && !(await caseOf(req, req.body.case_id))) return res.status(404).json({ error: "Case not found" });
+    if (req.body.case_id) { const cc = await caseOf(req, req.body.case_id); if (!cc) return res.status(404).json({ error: "Case not found" }); if (cc.merged_into) return res.status(400).json(MERGED); }
     // someone else's calendar only for whole-firm roles, the attorneys you work with, or a person on this case
     let owner = req.user.id; const want = +req.body.user_id;
     if (want && want !== req.user.id) {
@@ -317,10 +318,12 @@ function mount(app, { requireAuth, requireAdmin, wrap, audit }) {
       q("SELECT te.*, u.name AS who FROM time_entries te LEFT JOIN users u ON u.id=te.user_id WHERE te.case_id=$1 ORDER BY te.on_date DESC, te.id DESC LIMIT 200", [c.id]),
       q("SELECT id, number, issued, due, status, total, paid FROM invoices WHERE case_id=$1 ORDER BY id DESC", [c.id]),
       q("SELECT u.id, u.name, u.role FROM case_team t JOIN users u ON u.id=t.user_id WHERE t.case_id=$1 ORDER BY u.name", [c.id]),
-      q(`SELECT id, subject, from_addr, received_at FROM inbound_emails WHERE firm_id=$2 AND dismissed_at IS NULL
+      q(`SELECT id, subject, from_addr, received_at FROM inbound_emails WHERE firm_id=$2 AND dismissed_at IS NULL AND NOT ($3 = ANY(COALESCE(unlinked_case_ids,'{}')))
           AND ($3 = ANY(matched_case_ids) OR ($1 = ANY(causes) AND (lower(parsed->>'county') = lower($4) OR user_id=$5)))
           ORDER BY received_at DESC LIMIT 50`, [String(c.cause_no).toUpperCase(), req.user.firm_id, c.id, c.county || "", req.user.id]).catch(() => ({ rows: [] }))
     ]);
+    if (c.merged_into) { const mp = [c.merged_into, req.user.firm_id]; const t = (await q(`SELECT c.style, c.cause_no FROM cases c WHERE c.id=$1 AND c.firm_id=$2 AND ${access.caseCond(req.user, "c", mp)}`, mp)).rows[0];
+      c.merged_label = t ? t.style || t.cause_no : null; }   // the case it went into (named only if this person can open it)
     const events = await calendarItems(req.user.firm_id, { from: addDays(today(), -365), to: addDays(today(), 1500), caseId: c.id });
     const law = req.user.role !== "paralegal";   // billing stays with attorneys
     if (!access.trustOk(req.user)) for (const x of contacts.rows) delete x.trust;   // trust balances: trust access only (paralegals never)
@@ -370,6 +373,7 @@ function mount(app, { requireAuth, requireAdmin, wrap, audit }) {
     const tp = [+req.params.id, req.user.firm_id], tcond = access.caseCond(req.user, "c", tp);   // only a case this person may see
     const c = (await q(`SELECT c.*, u.name AS attorney, u.bar_number, u.email AS attorney_email FROM cases c LEFT JOIN users u ON u.id=c.user_id WHERE c.id=$1 AND c.firm_id=$2 AND ${tcond}`, tp)).rows[0];
     if (!c) return res.status(404).send("Not found");
+    if (c.merged_into) return res.status(400).send(MERGED.error);
     const contacts = (await q("SELECT ct.id, ct.kind, ct.name, ct.company, ct.email, ct.phone, ct.address, ct.notes, ct.created_by, ct.created_at, cc.role FROM case_contacts cc JOIN contacts ct ON ct.id=cc.contact_id WHERE cc.case_id=$1", [c.id])).rows;
     const events = await calendarItems(req.user.firm_id, { from: today(), to: addDays(today(), 1500), caseId: c.id });
     const f = (await q("SELECT name, address, phone, fax, website, logo, logo_mime, logo_w, logo_h FROM firms WHERE id=$1", [req.user.firm_id])).rows[0] || {};
@@ -392,7 +396,7 @@ function mount(app, { requireAuth, requireAdmin, wrap, audit }) {
   }));
   R.post("/tasks", requireAuth, wrap(async (req, res) => {
     const b = req.body || {}; const title = clean(b.title, 300); if (!title) return res.status(400).json({ error: "What needs doing?" });
-    if (b.case_id && !(await caseOf(req, b.case_id))) return res.status(404).json({ error: "Case not found" });
+    if (b.case_id) { const cc = await caseOf(req, b.case_id); if (!cc) return res.status(404).json({ error: "Case not found" }); if (cc.merged_into) return res.status(400).json(MERGED); }
     const assignee = +b.assignee && (await q("SELECT 1 FROM users WHERE id=$1 AND firm_id=$2", [+b.assignee, req.user.firm_id])).rowCount ? +b.assignee : req.user.id;
     const { rows } = await q("INSERT INTO tasks(firm_id, case_id, assignee, title, due_date, created_by) VALUES($1,$2,$3,$4,$5,$6) RETURNING *", [req.user.firm_id, +b.case_id || null, assignee, title, isDate(b.due_date) ? b.due_date : null, req.user.id]);
     res.json({ task: rows[0] });
@@ -539,7 +543,7 @@ function mount(app, { requireAuth, requireAdmin, wrap, audit }) {
   }));
   R.post("/time", requireAuth, wrap(async (req, res) => {
     const b = req.body || {};
-    if (b.case_id && !(await caseOf(req, b.case_id))) return res.status(404).json({ error: "Case not found" });
+    if (b.case_id) { const cc = await caseOf(req, b.case_id); if (!cc) return res.status(404).json({ error: "Case not found" }); if (cc.merged_into) return res.status(400).json(MERGED); }
     const minutes = Math.max(0, Math.round(+b.minutes || 0)), amount = b.amount !== undefined && b.amount !== "" && b.amount !== null ? money(b.amount) : null;
     if (!minutes && amount == null) return res.status(400).json({ error: "Enter the time (minutes) or an amount." });
     const rate = b.rate !== undefined && b.rate !== "" && b.rate !== null ? money(b.rate) : await rateFor(req.user.firm_id, +b.case_id || null, req.user.id);

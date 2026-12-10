@@ -293,6 +293,46 @@ function openSheet(title, html, wire) {
   const f = sh.querySelector("input,select,textarea,.sbtn"); if (f && window.matchMedia("(min-width:1000px)").matches) f.focus();
 }
 function closeSheet() { const sh = $("#sheet"); if (sh) { sh.hidden = true; sh.innerHTML = ""; } const s = $("#scrim"); if (s) s.hidden = true; }
+// Pick one of the cases this person can open (search by client / party name, case name or cause #). Used by the court-email
+// questions on Today, "Link to a case" on a court email, and Merge (Dec 9, 2026). onPick(case, sheet) may throw: its message shows here.
+function pickCase({ title = "Pick the case", note = "", not = null, suggested = [], onPick }) {
+  const row = c => `<button type="button" data-pk="${c.id}"><b>${esc(c.style || "Untitled case")}</b><small>${esc([c.cause_no || "Not filed yet", c.county ? c.county + " County" : "", c.clients ? "Client: " + c.clients : "", c.attorney || ""].filter(Boolean).join(" · "))}</small></button>`;
+  openSheet(title, `${note ? `<p class="mute" style="margin:0 0 8px">${note}</p>` : ""}
+    <label for="pkQ">Search your cases</label><input id="pkQ" type="search" autocomplete="off" placeholder="Client name, case name or cause #" data-nomic>
+    ${suggested.length ? `<div class="pkh">Likely matches</div><div class="pkres" id="pkSug">${suggested.map(row).join("")}</div>` : ""}
+    <div class="pkh" id="pkH">Your cases</div><div class="pkres" id="pkRes" aria-live="polite"><div class="mute">Loading…</div></div><div class="err" id="pkErr" role="alert"></div>`, sh => {
+    let t = null, seq = 0, all = {}; suggested.forEach(c => all[c.id] = c);
+    const wire = box => box.querySelectorAll("[data-pk]").forEach(b => b.onclick = async () => {
+      if (b.disabled) return; const err = sh.querySelector("#pkErr"); err.textContent = ""; sh.querySelectorAll("[data-pk]").forEach(x => x.disabled = true); b.setAttribute("aria-pressed", "true");
+      try { await onPick(all[+b.dataset.pk], sh); } catch (e) { err.textContent = e.message; sh.querySelectorAll("[data-pk]").forEach(x => { x.disabled = false; x.removeAttribute("aria-pressed"); }); }
+    });
+    const load = async () => { const my = ++seq, v = sh.querySelector("#pkQ").value.trim();
+      const nots = [].concat(not || []).filter(Boolean).join(",");
+      let r; try { r = await api(`/api/court-links/find?${new URLSearchParams({ q: v, ...(nots ? { not: nots } : {}) })}`); } catch (e) { r = { cases: [] }; }
+      if (my !== seq || !sh.querySelector("#pkRes")) return;
+      r.cases.forEach(c => all[c.id] = c);
+      const list = r.cases.filter(c => !suggested.some(x => x.id === c.id));   // a likely match is listed once, above
+      // nothing else to show while the likely matches above answer it: no heading, no "No case matches"
+      const sugHit = suggested.length && (!v || r.cases.some(c => suggested.some(x => x.id === c.id)));
+      sh.querySelector("#pkH").hidden = !list.length && !!sugHit;
+      sh.querySelector("#pkH").textContent = v ? (suggested.length ? "Other matching cases" : "Matching cases") : suggested.length ? "Other recent cases" : "Your recent cases";
+      sh.querySelector("#pkRes").innerHTML = list.map(row).join("") || (sugHit ? "" : `<div class="mute">${v ? `No open case matches “${esc(v)}”.` : "No open cases."}</div>`); wire(sh.querySelector("#pkRes")); };
+    if (sh.querySelector("#pkSug")) wire(sh.querySelector("#pkSug"));
+    sh.querySelector("#pkQ").oninput = () => { clearTimeout(t); t = setTimeout(load, 250); };
+    load();
+  });
+}
+// A yes / no question in the sheet before something that changes a case (Dec 9 review). onYes may throw: its message shows here.
+function confirmSheet(title, html, yes, onYes) {
+  openSheet(title, `<div style="overflow-wrap:anywhere">${html}</div><div class="err" id="cfErr" role="alert"></div>
+    <div class="mgbtns"><button type="button" class="btn" id="cfYes">${esc(yes)}</button><button type="button" class="btn ghost" id="cfNo">Cancel</button></div>`, sh => {
+    sh.querySelector("#cfNo").onclick = closeSheet;
+    const b = sh.querySelector("#cfYes"); b.focus();
+    b.onclick = async () => { b.disabled = true; try { await onYes(sh); } catch (e) { sh.querySelector("#cfErr").textContent = e.message; b.disabled = false; } };
+  });
+}
+// "X", "X and Y", "X, Y and Z"
+const andList = a => a.length < 2 ? (a[0] || "") : a.slice(0, -1).join(", ") + " and " + a[a.length - 1];
 function moreSheet() {
   const items = navGroups().flatMap(([, it]) => it).filter(([k]) => !PRIMARY.some(([p]) => p === k)).concat([["account", "Account"]]);
   openSheet("More", `<div class="sgrid">${items.map(([k, v]) => `<button type="button" class="sbtn${tab === k ? " on" : ""}" data-go="${k}">${ic(k, 20)}<span>${v}</span></button>`).join("")}</div>`,
@@ -507,7 +547,10 @@ async function inboxView(quiet) {
   if ($("#goCU")) $("#goCU").onclick = () => { tab = "court"; renderNav(); show(); };
   $$("[data-open]").forEach(c => c.onclick = () => emailView(+c.dataset.open));
 }
-async function emailView(id) {
+// opts.back "today": opened from Today, so Back returns there (the tab stays Today; a case opened from here says "Today" too)
+let emailBack = null;
+async function emailView(id, opts = {}) {
+  if (opts.back !== undefined) emailBack = opts.back; else if (tab !== "today") emailBack = null;
   const __v = ++viewSeq;   // a slower, older screen load must not draw over this one
   subView = true; if (window.leaveMail) leaveMail(); else document.body.classList.remove("mailmode");
   window.scrollTo(0, 0);
@@ -515,7 +558,7 @@ async function emailView(id) {
   const m = r.email, sm = r.summary;
   const linkify = t => esc(t).replace(/(https?:\/\/[^\s<]+)/g, u => `<a class="link" href="${u}" target="_blank" rel="noopener">${u.length > 70 ? u.slice(0, 70) + "…" : u}</a>`);
   if (__v !== viewSeq) return;   // the person already opened another screen
-  $("#app").innerHTML = `<button class="btn sm ghost" id="bk">← Court notices</button>
+  $("#app").innerHTML = `<button class="btn sm ghost" id="bk">← ${emailBack === "today" ? "Today" : "Court notices"}</button>
    <div class="card" style="margin-top:10px"><div class="row"><span class="tag ${TYPE_TAG[sm.type] || "n"}">${esc(sm.type)}</span><span class="mute" style="margin-left:auto">${new Date(m.received_at).toLocaleString()}</span></div>
    <h2 style="margin-top:8px">${esc(m.subject || "(no subject)")}</h2><div class="mute">From: ${esc(m.from_addr)}</div></div>
    <div class="card"><h3>Summary</h3>
@@ -525,6 +568,7 @@ async function emailView(id) {
      ${sm.lines.length ? `<ul style="padding-left:18px;margin:6px 0">${sm.lines.map(l => `<li>${esc(l)}</li>`).join("")}</ul>` : `<p class="mute">No key lines found — see the exact email below.</p>`}
      ${sm.links.length ? `<div style="margin:6px 0"><b>Links:</b><br>${sm.links.map(u => `<a class="link" href="${esc(u)}" target="_blank" rel="noopener">${esc(u.length > 70 ? u.slice(0, 70) + "…" : u)}</a>`).join("<br>")}</div>` : ""}
      <p class="mute" style="margin-bottom:0;font-size:12px">Summary is pulled from the email automatically — check the exact email before relying on it.</p></div>
+   ${m.kind === "forward_confirm" ? "" : `<div class="card" id="emCase" aria-live="polite"><h3 style="margin:0">Case</h3><div class="mute" style="margin-top:6px">Loading…</div></div>`}
    <div class="card"><div class="row" style="justify-content:space-between"><h3 style="margin:0">Exact email</h3>
      <div class="row">${m.html ? `<button class="btn sm" id="vF">Formatted</button>` : ""}<button class="btn sm ${m.html ? "ghost" : ""}" id="vT">Plain text</button></div></div>
      <div id="exact" style="margin-top:10px"></div></div>`;
@@ -533,9 +577,41 @@ async function emailView(id) {
   const showT = () => { $("#exact").innerHTML = `<div class="optext" style="font-family:inherit;font-size:14px">${linkify(m.body || "(empty)")}</div>`; $("#vT").className = "btn sm"; if ($("#vF")) $("#vF").className = "btn sm ghost"; };
   if ($("#vF")) $("#vF").onclick = showF; $("#vT").onclick = showT;
   m.html ? showF() : showT();
-  $("#bk").onclick = () => { tab = "inbox"; renderNav(); window.mailOpenCourt ? mailOpenCourt() : show(); };
+  $("#bk").onclick = () => { if (emailBack === "today") { emailBack = null; return nav("today"); } tab = "inbox"; renderNav(); window.mailOpenCourt ? mailOpenCourt() : show(); };
   $$("[data-case]").forEach(a => a.onclick = () => window.caseHub ? caseHub(+a.dataset.case) : (tab = "cases", renderNav(), show()));
   inboxUnread = Math.max(0, inboxUnread - 1); renderNav();
+  if ($("#emCase")) emCase(id, __v);
+}
+// "Link to a case" on a court email (Dec 9, 2026): which case(s) it's on, attach it to another, or move it (it leaves the wrong one).
+// Each change is confirmed first, saying exactly what will happen (the server works it out: dry run).
+async function emCase(id, __v) {
+  let r; try { r = await api(`/api/email-alerts/${id}/cases`); } catch (e) { return; }
+  const box = $("#emCase"); if (!box || __v !== viewSeq) return;
+  const name = c => `${c.style}${c.cause_no ? " · " + c.cause_no : " · not filed yet"}`;
+  const one = c => `<a class="link" data-emc="${c.id}">${esc(name(c))}</a>`;
+  const refresh = () => emailView(id);
+  box.innerHTML = `<h3 style="margin:0">Case</h3>
+    ${r.suggestion && window.clRow ? `<div style="margin:8px -18px 0">${clRow(r.suggestion, { email: true })}</div>` : ""}
+    ${r.dismissed ? `<div class="linkb" style="margin-top:8px"><span>You said this isn't a case email${r.notice.cause_no ? ` (${esc(r.notice.cause_no)})` : ""}. Later court emails for it go to Mail without asking.</span><button type="button" class="btn sm ghost" id="emAgain">Ask me again</button></div>` : ""}
+    ${r.suggestion && !r.cases.length ? "" : `<p style="margin:8px 0 0;overflow-wrap:anywhere">${r.cases.length ? `On ${r.cases.map(one).join(", ")}` : `<span class="mute">Not on any of your cases.</span>`}</p>
+    <div class="emcase">${r.cases.length ? `<button type="button" class="btn sm ghost" data-em="move">Move to another case</button><button type="button" class="btn sm ghost" data-em="add">Also link to another case</button>` : `<button type="button" class="btn sm" data-em="add">Link to a case</button>`}</div>`}`;
+  box.querySelectorAll("[data-emc]").forEach(a => a.onclick = () => window.caseHub && caseHub(+a.dataset.emc));
+  if (r.suggestion && window.wireCl) wireCl(box, [r.suggestion], refresh);
+  if ($("#emAgain")) $("#emAgain").onclick = async () => { try { await api(`/api/court-links/${r.dismissed.id}/again`, { method: "POST" }); toast("It's back on Today"); refresh(); } catch (e) { fail(e); } };
+  const on = r.cases.map(c => c.style), n = on.length;
+  box.querySelectorAll("[data-em]").forEach(b => b.onclick = () => { const move = b.dataset.em === "move";
+    pickCase({ title: move ? "Move this email to which case?" : "Link this email to which case?", not: r.cases.map(c => c.id),
+      note: move ? `It comes off ${n === 1 ? "the case" : `the ${n} cases`} it's on now and goes on the case you pick.` : "It shows on the case you pick too.",
+      onPick: async c => {
+        const d = await api(`/api/email-alerts/${id}/link`, { method: "POST", body: { case_id: c.id, move, dry: true } });
+        const off = (d.moved_from || []).map(x => x.label);
+        confirmSheet(move ? "Move this email?" : "Link this email?",
+          `<p style="margin:0">${move && off.length ? `It comes off <b>${esc(andList(off))}</b> and goes on <b>${esc(d.case_label)}</b>.` : `It goes on <b>${esc(d.case_label)}</b>.`}</p>
+           ${d.cause_set ? `<p style="margin:8px 0 0"><b>${esc(d.case_label)}</b> has no court cause # yet, so it also gets <b>${esc(d.cause_set)}</b>${d.emails > 1 ? ` and the other ${d.emails - 1} court email${d.emails === 2 ? "" : "s"} for it` : ""}.</p>` : ""}`,
+          move ? "Move it" : "Link it", async () => {
+            const x = await api(`/api/email-alerts/${id}/link`, { method: "POST", body: { case_id: c.id, move } }); closeSheet();
+            toast(`${move ? "Moved" : "Linked"} to ${c.style}${x.cause_set ? " — cause # " + x.cause_set + " added" : ""}`); refresh(); });
+      } }); });
 }
 
 // ---------------- court logins / county sync ----------------
@@ -848,7 +924,7 @@ async function casesView() {
   if (__v !== viewSeq) return;   // the person already opened another screen
   app.innerHTML = `
   ${data.alerts ? `<div class="card" style="background:#fdf1d8;border-color:#f1dfa4"><b>${data.alerts} case alert${data.alerts === 1 ? "" : "s"}</b> (court dates, court emails, new case law, cases ready to close). <a class="link" id="seeAlerts">Show them</a></div>` : ""}
-  <div class="card"><div class="mute">Counties for automatic court pulls and court emails</div><div style="font-weight:600">${esc(me.counties.join(", ") || "None picked")} <a class="link" id="goCounties" style="font-weight:400;font-size:14px">Change</a></div>
+  <div class="card"><div class="mute">Counties for automatic court pulls and court emails</div><div style="font-weight:600">${esc(me.counties.join(", ") || "None picked")} <a class="link" id="goCounties" href="#" role="button" style="font-weight:400;font-size:14px;display:inline-flex;align-items:center;min-height:44px;min-width:44px;padding:0 8px;vertical-align:middle">Change</a></div>
    <div class="mute" style="margin-top:4px">Cases can be in any Texas county: add them below or import a CSV. Auto-pull: connect under <a class="link" id="goCourt">Court Logins</a> (live: ${esc(Object.entries(META.connectors).filter(([, v]) => v.status !== "blocked").map(([k]) => k).join(", ") || "none right now — use re:SearchTX alerts")}).</div></div>
   <div class="card"><div class="grid">
    <div><label>Show</label><select id="v"><option value="mine">${me.sees_firm ? "My cases" : "My cases (and cases I'm on)"}</option>${me.sees_firm && me.firm_kind !== "solo" ? `<option value="firm">Whole firm</option>` : ""}<option value="tracked">Tracked cases</option><option value="watched">Watching court dates</option><option value="alerts">Alerts (dates, filings, case law, ready to close)</option><option value="closed">Closed cases</option></select></div>
@@ -865,7 +941,7 @@ async function casesView() {
   <div class="mute" style="margin:0 4px 8px">${cs.length} case${cs.length === 1 ? "" : "s"}</div>
   ${(/^stage/.test(caseF.sort) ? cs.map((c, i) => (i === 0 || (cs[i - 1].stage || "") !== (c.stage || "") ? `<h3 class="stgh">${esc(c.stage || "No stage set")} <span class="mute">${cs.filter(x => (x.stage || "") === (c.stage || "")).length}</span></h3>` : "") + caseCard(c)) : cs.map(caseCard)).join("") || `<div class="card mute">No cases here yet.</div>`}`;
   $("#goCourt").onclick = () => { tab = "court"; renderNav(); show(); };
-  $("#goCounties").onclick = () => nav("counties");
+  $("#goCounties").onclick = e => { e.preventDefault(); nav("counties"); };
   if ($("#seeAlerts")) $("#seeAlerts").onclick = () => { caseF.view = "alerts"; casesView(); };
   if ($("#af2")) { $("#af2").value = caseF.attorney; $("#af2").onchange = e => { caseF.attorney = e.target.value; if (e.target.value && caseF.view === "mine") caseF.view = "firm"; casesView(); }; }
   const wa = $("#watchAll");
@@ -903,11 +979,11 @@ async function casesView() {
 function caseCard(c) {
   const st = /new/i.test(c.status || "") ? "n" : /trial|mediation|hearing/i.test(c.status || "") ? "y" : "g";
   const pre = /^PRE-/.test(c.cause_no || ""), closed = c.stage === "Closed";
-  return `<div class="card" id="case-${c.id}"><div class="row">${c.stage ? `<span class="tag stg">${esc(c.stage)}</span>` : ""}${c.status ? `<span class="tag ${st}">${esc(c.status)}</span>` : ""}${c.tracked ? `<span class="tag y">★ Tracked</span>` : ""}<span class="mute">${esc(c.county)} County${c.court ? " · " + esc(c.court) : ""}</span></div>
+  return `<div class="card" id="case-${c.id}"><div class="row">${c.stage ? `<span class="tag stg">${esc(c.stage)}</span>` : ""}${c.merged_into ? `<span class="tag k">Merged</span>` : c.status ? `<span class="tag ${st}">${esc(c.status)}</span>` : ""}${c.tracked ? `<span class="tag y">★ Tracked</span>` : ""}<span class="mute">${esc(c.county)} County${c.court ? " · " + esc(c.court) : ""}</span></div>
    <h3 style="margin-top:6px">${esc(c.style || c.cause_no)}</h3>
-   ${closed ? `<div class="closedb"><span><b>Closed</b>${c.closed_at ? " " + esc(new Date(c.closed_at).toLocaleDateString()) : ""}${c.closed_why ? " · " + esc(c.closed_why) : ""}</span>${me.role === "admin" ? `<button type="button" class="btn sm ghost" data-a="reopen">Reopen</button>` : ""}</div>` : ""}
+   ${closed ? `<div class="closedb"><span><b>Closed</b>${c.closed_at ? " " + esc(new Date(c.closed_at).toLocaleDateString()) : ""}${c.closed_why ? " · " + esc(c.closed_why) : ""}</span>${me.role === "admin" && !c.merged_into ? `<button type="button" class="btn sm ghost" data-a="reopen">Reopen</button>` : ""}</div>` : ""}
    ${c.close_ready_at && !closed ? `<div class="readyb"><span><b>${/^Imported as Closed/.test(c.close_ready_why || "") ? "Imported as closed" : "Court shows final"} — ${me.role === "admin" ? "ready for admin close-out." : "ask your firm admin to close it out."}</b>${c.close_ready_why ? ` <span style="color:var(--ink2)">${esc(c.close_ready_why)}</span>` : ""}</span>${me.role === "admin" ? `<button type="button" class="btn sm" data-a="closeout">Close out</button>` : ""}</div>` : ""}
-   <div class="kv"><div><b>Cause #</b>${pre ? "Not filed yet" : esc(c.cause_no)}</div><div><b>Type</b>${esc(c.case_type || "—")}</div><div><b>Filed</b>${c.filed_date ? String(c.filed_date).slice(0, 10) : "—"}</div>
+   <div class="kv"><div><b>Cause #</b>${pre ? "Not filed yet" : c.merged_into ? "(merged) " + esc(c.cause_no.replace(/^MERGED-\d+-/, "")) : esc(c.cause_no)}</div><div><b>Type</b>${esc(c.case_type || "—")}</div><div><b>Filed</b>${c.filed_date ? String(c.filed_date).slice(0, 10) : "—"}</div>
    <div><b>Next</b>${esc(c.next_setting || "—")}</div><div><b>Appeals to</b>${esc(META.appeals[c.county] || "—")}</div><div><b>Attorney</b>${esc(c.attorney || "—")}</div></div>
    ${c.date_alert ? `<div class="card" style="background:#fdf1d8;border-color:#f1dfa4;margin:10px 0 0;padding:10px"><b>Court date changed</b><div>${esc(c.date_alert)}</div><div class="mute">${c.date_alert_at ? new Date(c.date_alert_at).toLocaleString() : ""}</div><button class="btn sm" data-a="ack" style="margin-top:6px">Got it</button></div>` : ""}
    ${c.filing_alert ? `<div class="card" style="background:#e3f4ea;border-color:#bfe3cd;margin:10px 0 0;padding:10px"><b>Court email</b><div style="font-size:14px">${esc(c.filing_alert)}</div><div class="mute">${c.filing_alert_at ? new Date(c.filing_alert_at).toLocaleString() : ""}</div><button class="btn sm" data-a="fileack" style="margin-top:6px">Got it</button></div>` : ""}

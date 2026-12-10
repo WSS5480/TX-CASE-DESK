@@ -549,6 +549,7 @@ const CASE_COLS = ["county", "cause_no", "court", "style", "case_type", "filed_d
 // The firm's own case stages, in order (the Cases list sorts by this). "Status" stays what the court says.
 const STAGES = ["Intake", "Pre-litigation", "Demand / negotiation", "Filed – pleadings", "Discovery", "Motions", "Mediation", "Trial preparation", "Trial", "Post-trial / appeal", "Settled", "Closed"];
 const PRE_FILING = ["Intake", "Pre-litigation", "Demand / negotiation"];   // no cause # yet: the app holds a PRE- number until it's filed
+const countyOf = v => COUNTIES.find(x => x.toLowerCase() === String(v || "").trim().toLowerCase().replace(/\s+county$/, "")) || null;   // "dallas county" → "Dallas"
 const preCause = () => "PRE-" + new Date().toISOString().slice(2, 7).replace("-", "") + "-" + crypto.randomBytes(3).toString("hex").toUpperCase();
 function cleanCase(b) {
   const o = {};
@@ -586,6 +587,8 @@ async function closeGate(req, cur, c, db) {
   const toClosed = c.stage === "Closed" && cur.stage !== "Closed", fromClosed = cur.stage === "Closed" && c.stage !== "Closed";
   if (!toClosed && !fromClosed) return null;
   if (req.user.role !== "admin") throw refuse(403, { error: toClosed ? ADMIN_CLOSE : ADMIN_REOPEN, code: "ADMIN_ONLY" });
+  if (fromClosed && cur.merged_into) { const t = (await db.query("SELECT style, cause_no FROM cases WHERE id=$1", [cur.merged_into])).rows[0];
+    throw refuse(400, { error: `Merged cases can't be reopened. Work in ${t ? t.style || t.cause_no : "the case it was merged into"}.`, code: "MERGED" }); }
   if (fromClosed) return { reopened: true };
   const given = (req.body || {}).override_reason, typed = reasonOf(given, 0);   // a reason that isn't text is refused even when nothing is open
   const co = await closeout.check(req.user, cur, db), open = co.items.filter(i => !i.clear);   // on the transaction's own connection, one query at a time
@@ -619,13 +622,15 @@ app.get("/api/cases", requireAuth, wrap(async (req, res) => {
     : { style: "lower(COALESCE(NULLIF(c.style,''), c.cause_no)) ASC", updated: "c.updated_at DESC NULLS LAST" }[req.query.sort] || `${alertsFirst}, c.filed_date DESC NULLS LAST`;
   const { rows } = await q(`SELECT c.*, u.name AS attorney FROM cases c LEFT JOIN users u ON u.id=c.user_id WHERE ${where} ORDER BY ${order}, c.id DESC LIMIT 500`, params);
   const ap = [req.user.firm_id];
-  const al = await q(`SELECT count(*)::int n FROM cases c WHERE c.firm_id=$1 AND c.stage IS DISTINCT FROM 'Closed' AND (c.date_alert IS NOT NULL OR c.law_alert IS NOT NULL OR c.filing_alert IS NOT NULL OR c.close_ready_at IS NOT NULL) AND ${access.seesFirm(req.user) && req.user.role !== "attorney" ? "TRUE" : access.seesFirm(req.user) ? (ap.push(req.user.id), "c.user_id=$2") : access.caseCond(req.user, "c", ap)}`, ap);
+  const al = await q(`SELECT count(*)::int n FROM cases c WHERE c.firm_id=$1 AND c.stage IS DISTINCT FROM 'Closed' AND (c.date_alert IS NOT NULL OR c.law_alert IS NOT NULL OR c.filing_alert IS NOT NULL OR c.close_ready_at IS NOT NULL) AND ${access.caseCond(req.user, "c", ap)}`, ap);   // the same cases the Alerts view lists for this person (whole firm for anyone with firm access)
   res.json({ cases: rows, alerts: al.rows[0].n });
 }));
 app.post("/api/cases", requireAuth, wrap(async (req, res) => {
   const c = cleanCase(req.body || {});
   if (!c.cause_no && PRE_FILING.includes(c.stage)) c.cause_no = preCause();   // not filed yet
-  if (!c.county || !COUNTIES.includes(c.county) || !c.cause_no) return res.status(400).json({ error: c.county ? "Add the cause #. Not filed yet? Set the stage to Intake, Pre-litigation or Demand / negotiation and leave the cause # blank." : "County is required." });
+  // county: any capitalization, with or without a trailing " County" (same as the CSV import, Dec 9, 2026)
+  if (c.county) { const k = countyOf(c.county); if (!k) return res.status(400).json({ error: "Pick a Texas county." }); c.county = k; }
+  if (!c.county || !c.cause_no) return res.status(400).json({ error: c.county ? "Add the cause #. Not filed yet? Set the stage to Intake, Pre-litigation or Demand / negotiation and leave the cause # blank." : "County is required." });
   if (c.stage === "Closed" && req.user.role !== "admin") return res.status(403).json({ error: ADMIN_CLOSE, code: "ADMIN_ONLY" });   // an old matter added as closed: firm admins only
   if (c.stage === "Closed") c.closed_why = `Added as closed by ${req.user.name}`;
   const cols = Object.keys(c);
@@ -1047,7 +1052,7 @@ app.delete("/api/firm/court-inbox/mailbox", requireAuth, requireAdmin, wrap(asyn
 // Court notices that came to the shared inbox and couldn't be matched to a case or an attorney
 const needHandler = (req, res, next) => courtHandler(req.user) ? next() : res.status(403).json({ error: "Only the firm admin and people they pick can assign court notices." });
 app.get("/api/court-queue", requireAuth, needHandler, wrap(async (req, res) => {
-  const { rows } = await q(`SELECT id, from_addr, subject, body, kind, causes, matched_case_ids, parsed, received_at FROM inbound_emails
+  const { rows } = await q(`SELECT id, from_addr, subject, body, kind, causes, matched_case_ids, unlinked_case_ids, parsed, received_at FROM inbound_emails
     WHERE firm_id=$1 AND shared AND user_id IS NULL AND dismissed_at IS NULL ORDER BY received_at DESC LIMIT 100`, [req.user.firm_id]);
   const all = await caseRows(req.user.firm_id, [...new Set(rows.flatMap(r => r.causes || []))], req.user);
   const people = (await q("SELECT id, name, role FROM users WHERE firm_id=$1 AND active AND role IN ('admin','partner','manager','attorney') ORDER BY name", [req.user.firm_id])).rows;
@@ -1101,12 +1106,14 @@ app.post("/api/court-queue/:id/assign", requireAuth, needHandler, wrap(async (re
     matched_case_ids = CASE WHEN $4::int IS NULL THEN matched_case_ids ELSE array(SELECT DISTINCT unnest(coalesce(matched_case_ids,'{}') || ARRAY[$4::int])) END
     WHERE id=$1 AND user_id IS NULL AND dismissed_at IS NULL`, [e.id, owner, req.user.id, caseId]);
   if (!done.rowCount) return res.status(409).json({ error: "Someone else just assigned or removed that notice." });
+  await q("UPDATE court_link_suggestions SET status='assigned', case_id=$3, decided_by=$4, decided_at=now() WHERE firm_id=$1 AND email_id=$2 AND status='pending'", [fid, e.id, caseId, req.user.id]);   // assigned from the queue: the Today question is settled
   await audit(req, "court_notice_assigned", { email: e.id, to: owner, case: caseId, created });
   res.json({ ok: true, owner, case_id: caseId, created });
 }));
 app.post("/api/court-queue/:id/dismiss", requireAuth, needHandler, wrap(async (req, res) => {
   const r = await q("UPDATE inbound_emails SET dismissed_at=now(), assigned_by=$3 WHERE id=$1 AND firm_id=$2 AND shared AND user_id IS NULL", [+req.params.id, req.user.firm_id, req.user.id]);
   if (!r.rowCount) return res.status(404).json({ error: "Not found" });
+  await q("UPDATE court_link_suggestions SET status='dismissed', decided_by=$3, decided_at=now() WHERE firm_id=$1 AND email_id=$2 AND status='pending'", [req.user.firm_id, +req.params.id, req.user.id]);
   await audit(req, "court_notice_dismissed", { email: +req.params.id }); res.json({ ok: true });
 }));
 
@@ -1127,14 +1134,16 @@ app.get("/api/email-alerts", requireAuth, wrap(async (req, res) => {
 }));
 app.get("/api/email-alerts/:id", requireAuth, wrap(async (req, res) => {
   // the person it went to, an assigner (unassigned shared notices), or anyone who can see a case the email is about
-  const p = [+req.params.id, req.user.id, req.user.firm_id, courtHandler(req.user)];
-  // "about a case" = matched to it when it arrived, or same cause # in the same county (a cause # alone can repeat across counties)
-  const onCase = `(dismissed_at IS NULL AND EXISTS (SELECT 1 FROM cases c WHERE c.firm_id=$3 AND (c.id = ANY(e.matched_case_ids) OR (upper(c.cause_no) = ANY(e.causes) AND lower(e.parsed->>'county') = lower(c.county))) AND ${access.caseCond(req.user, "c", p)}))`;
-  const { rows } = await q(`SELECT id, from_addr, subject, body, html, kind, causes, matched_case_ids, parsed, received_at, user_id, shared FROM inbound_emails e WHERE id=$1 AND firm_id=$3 AND (user_id=$2 OR ($4 AND shared AND user_id IS NULL) OR ${onCase})`, p);
+  // "about a case" = matched to it when it arrived, or same cause # in the same county (a cause # alone can repeat across counties),
+  // unless it was moved off that case; also an email behind a "Is this one of your cases?" decision this person makes (courtlink.js)
+  if (!/^\d{1,12}$/.test(String(req.params.id))) return res.status(404).json({ error: "Not found" });
+  const p = [+req.params.id, req.user.firm_id];
+  const { rows } = await q(`SELECT id, from_addr, subject, body, html, kind, causes, matched_case_ids, unlinked_case_ids, parsed, received_at, user_id, shared FROM inbound_emails e WHERE id=$1 AND firm_id=$2 AND ${require("./courtlink").emailCond(req.user, p)}`, p);
   if (!rows[0]) return res.status(404).json({ error: "Not found" });
   if (rows[0].user_id === req.user.id && !req.devView) await q("UPDATE inbound_emails SET read_at=now() WHERE id=$1 AND read_at IS NULL", [rows[0].id]);
   const cm = await caseMap(req.user.firm_id, rows[0].causes || [], req.user, rows[0].matched_case_ids || [], (rows[0].parsed || {}).county);
-  delete rows[0].matched_case_ids; delete rows[0].parsed;
+  for (const [k, v] of Object.entries(cm)) if ((rows[0].unlinked_case_ids || []).includes(v.id)) delete cm[k];   // moved off that case
+  delete rows[0].matched_case_ids; delete rows[0].unlinked_case_ids; delete rows[0].parsed;
   res.json({ email: rows[0], summary: inbound.summarize(rows[0], cm) });
 }));
 // cause # → case. The same cause # can exist in two counties: the case the email was matched to wins, then the county it names.
@@ -1151,10 +1160,10 @@ function pickCases(rows, causes, prefer = [], county = null) {
   return Object.fromEntries(list.map(r => [r.c, { id: r.id, style: r.style, county: r.county }]));
 }
 async function caseMap(firmId, causes, viewer, prefer = [], county = null) { return pickCases(await caseRows(firmId, causes, viewer), causes, prefer, county); }
-const mapFor = (all, r) => pickCases(all, r.causes, r.matched_case_ids || [], (r.parsed || {}).county);
+const mapFor = (all, r) => { const off = r.unlinked_case_ids || []; return pickCases(all.filter(c => !off.includes(c.id)), r.causes, r.matched_case_ids || [], (r.parsed || {}).county); };   // never a case the email was moved off
 // Inbox: every email received for this attorney, newest first, each with a short summary.
 app.get("/api/inbox", requireAuth, wrap(async (req, res) => {
-  const { rows } = await q("SELECT id, from_addr, subject, body, kind, causes, matched_case_ids, parsed, read_at, received_at FROM inbound_emails WHERE user_id=$1 AND dismissed_at IS NULL ORDER BY received_at DESC LIMIT 200", [req.user.id]);
+  const { rows } = await q("SELECT id, from_addr, subject, body, kind, causes, matched_case_ids, unlinked_case_ids, parsed, read_at, received_at FROM inbound_emails WHERE user_id=$1 AND dismissed_at IS NULL ORDER BY received_at DESC LIMIT 200", [req.user.id]);
   const all = await caseRows(req.user.firm_id, [...new Set(rows.flatMap(r => r.causes || []))], req.user);
   res.json({ unread: rows.filter(r => !r.read_at).length, emails: rows.map(r => {
     const sm = inbound.summarize(r, mapFor(all, r));
@@ -1260,6 +1269,7 @@ require("./mailbox").mount(app, { requireAuth, wrap, audit });   // full mail cl
 require("./discovery").mount(app, { requireAuth, wrap, audit });   // discovery responses: split, AI draft, attorney approves, serve
 require("./dictate").mount(app, { requireAuth, wrap });   // dictation: AI fixes grammar, the person chooses to insert it
 require("./convos").mount(app, { requireAuth, wrap, audit });   // conversation log on each case
+require("./courtlink").mount(app, { requireAuth, wrap, audit });   // court emails for a case added before filing: link suggestions, Link to a case, merge duplicates (Dec 9, 2026)
 require("./links").mount(app, { requireAuth, wrap, audit });   // client page and co-counsel links per case (public /c/… and /cc/… pages)
 closeout.mount(app, { requireAuth, wrap });   // close-out checklist before a firm admin closes a case
 require("./activity").mount(app, { requireAuth, wrap });   // activity log: everything on a case in one timeline

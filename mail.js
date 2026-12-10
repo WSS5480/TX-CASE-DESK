@@ -347,7 +347,7 @@ async function rescanOld() {
     // court emails stored by an earlier check that matched no case: drop and read again (not dismissed), so the better reading can file them.
     // Marked done first, so a check that fails can never repeat the clean-up. Personal mailboxes only — never the shared court inbox.
     const mk = await q(`UPDATE mailboxes SET stats = jsonb_set(COALESCE(stats,'{}'::jsonb), '{v}', to_jsonb($2::int)) WHERE id=$1 AND provider='imap' AND shared_firm IS NULL AND status='ok' AND COALESCE(stats->>'v','') <> $2::text RETURNING user_id`, [r.id, SCAN_V]);
-    if (mk.rows[0]) await q(`DELETE FROM inbound_emails WHERE user_id=$1 AND NOT COALESCE(shared,false) AND source='imap' AND dismissed_at IS NULL AND COALESCE(cardinality(matched_case_ids),0)=0`, [mk.rows[0].user_id]);
+    if (mk.rows[0]) await dropUnmatched(mk.rows[0].user_id);
     await syncMailbox(r.id, { days: 30, fresh: true });
   }
   return rows.length;
@@ -358,7 +358,13 @@ async function syncAll() {
   return rows.length;
 }
 
-module.exports = { fetchImap, PROVIDERS, NAMES, configured, configuredFor, msKeys, testFirmKeys, startUrl, finish, syncMailbox, syncAll, rescanOld, running, connectImap, imapGuess, accessToken, imapClient, imapError, COURT_SENDER };
+// court emails an earlier IMAP reading filed on no case: dropped so the next reading can file them — never one behind a
+// "which case?" question (courtlink.js; the question, its answer and the email stay)
+async function dropUnmatched(userId) {
+  return (await q(`DELETE FROM inbound_emails WHERE user_id=$1 AND NOT COALESCE(shared,false) AND source='imap' AND dismissed_at IS NULL AND COALESCE(cardinality(matched_case_ids),0)=0
+    AND NOT EXISTS (SELECT 1 FROM court_link_suggestions s WHERE s.email_id=inbound_emails.id)`, [userId])).rowCount;
+}
+module.exports = { dropUnmatched, fetchImap, PROVIDERS, NAMES, configured, configuredFor, msKeys, testFirmKeys, startUrl, finish, syncMailbox, syncAll, rescanOld, running, connectImap, imapGuess, accessToken, imapClient, imapError, COURT_SENDER };
 
 // ======================= Auto-detect who hosts an email domain =======================
 const dns = require("dns").promises;

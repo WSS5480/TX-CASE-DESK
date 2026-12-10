@@ -609,6 +609,41 @@ ALTER TABLE firms ADD COLUMN IF NOT EXISTS ai_key_last4 TEXT;
 ALTER TABLE firms ADD COLUMN IF NOT EXISTS ai_key_at TIMESTAMPTZ;
 ALTER TABLE firms ADD COLUMN IF NOT EXISTS ai_key_by TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS ai_limit_usd NUMERIC(10,2);   -- optional monthly AI limit for this person (null = none)
+-- Court emails for a case added before filing (owner decision Dec 9, 2026; courtlink.js). A notice naming a cause # the firm
+-- doesn't have, whose names look like one of the attorney's cases with no court cause # yet, creates no case: it waits here for
+-- the attorney (user_id; NULL = the firm's shared inbox with no attorney named: firm admins / court-notice handlers) to decide.
+CREATE TABLE IF NOT EXISTS court_link_suggestions (
+  id SERIAL PRIMARY KEY,
+  firm_id INT NOT NULL REFERENCES firms(id) ON DELETE CASCADE,
+  user_id INT REFERENCES users(id) ON DELETE SET NULL,          -- who decides
+  email_id BIGINT REFERENCES inbound_emails(id) ON DELETE CASCADE,
+  cause_no TEXT NOT NULL, county TEXT, court TEXT, style TEXT, next_setting TEXT,   -- what the notice says
+  candidates JSONB NOT NULL DEFAULT '[]',                       -- [{id, score, why}] best first
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','linked','new','dismissed','assigned')),
+  case_id INT REFERENCES cases(id) ON DELETE SET NULL,          -- the case it was linked to / created
+  decided_by INT REFERENCES users(id) ON DELETE SET NULL,
+  decided_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS court_link_pending ON court_link_suggestions(firm_id, upper(cause_no)) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS court_link_email ON court_link_suggestions(email_id);
+-- an email moved off a case it would otherwise match by cause # (Link to a case → Move)
+ALTER TABLE inbound_emails ADD COLUMN IF NOT EXISTS unlinked_case_ids INT[];
+-- a duplicate case merged into another is kept, Closed and emptied, pointing at the case it went into (nothing is ever destroyed)
+ALTER TABLE cases ADD COLUMN IF NOT EXISTS merged_into INT REFERENCES cases(id) ON DELETE SET NULL;
+-- one waiting question per cause # per decider (two emails at the same moment can't make two)
+CREATE UNIQUE INDEX IF NOT EXISTS court_link_pending1 ON court_link_suggestions(firm_id, upper(cause_no), COALESCE(user_id, 0)) WHERE status = 'pending';
+-- the case a merged case finally went into (follows a chain of merges, at most 10 steps); NULL when it wasn't merged
+CREATE OR REPLACE FUNCTION tcd_merged_target(cid INT) RETURNS INT AS $$
+DECLARE cur INT := cid; nxt INT; i INT := 0;
+BEGIN
+  LOOP
+    SELECT merged_into INTO nxt FROM cases WHERE id = cur;
+    EXIT WHEN nxt IS NULL OR i >= 10;
+    cur := nxt; i := i + 1;
+  END LOOP;
+  RETURN CASE WHEN cur = cid THEN NULL ELSE cur END;
+END $$ LANGUAGE plpgsql STABLE;
 CREATE TABLE IF NOT EXISTS ai_usage (                                   -- one row per AI call; kept after a demo firm is deleted so the demo's monthly cap holds
   id BIGSERIAL PRIMARY KEY,
   firm_id INT REFERENCES firms(id) ON DELETE SET NULL,
@@ -685,9 +720,11 @@ const LATE_INDEXES = [
   // the Activity log's audit rows (activity.js AUD): team, conversations (edit, delete, restore), close-outs over open items,
   // dismissed ready-to-close flags, documents, dates, tasks, discovery (Nov 20, 2026; replaces the older audit_case)
   // audit_case3 adds client / co-counsel links made and turned off (Nov 20, 2026, links.js); it replaces audit_case2, which replaced audit_case
-  ["audit_case3", `CREATE INDEX CONCURRENTLY IF NOT EXISTS audit_case3 ON audit_log(firm_id, (COALESCE(detail->>'case', detail->>'case_id')), at DESC) WHERE action IN ('case_team_added','case_team_removed','convo_edit','convo_delete','convo_restore','case_close_override','close_ready_dismissed','document_shared','document_deleted','event_deleted','task_deleted','discovery_set_deleted','link_made','link_revoked')`],
-  ["audit_case_old", `DROP INDEX CONCURRENTLY IF EXISTS audit_case`, "audit_case3"],   // older ones dropped only once audit_case3 is built and valid
-  ["audit_case2_old", `DROP INDEX CONCURRENTLY IF EXISTS audit_case2`, "audit_case3"],
+  // audit_case4 adds court emails linked / moved and cases merged (Dec 9, 2026, courtlink.js); it replaces audit_case3
+  ["audit_case4", `CREATE INDEX CONCURRENTLY IF NOT EXISTS audit_case4 ON audit_log(firm_id, (COALESCE(detail->>'case', detail->>'case_id')), at DESC) WHERE action IN ('case_team_added','case_team_removed','convo_edit','convo_delete','convo_restore','case_close_override','close_ready_dismissed','document_shared','document_deleted','event_deleted','task_deleted','discovery_set_deleted','link_made','link_revoked','court_email_linked','court_email_unlinked','case_merged')`],
+  ["audit_case_old", `DROP INDEX CONCURRENTLY IF EXISTS audit_case`, "audit_case4"],   // older ones dropped only once audit_case4 is built and valid
+  ["audit_case2_old", `DROP INDEX CONCURRENTLY IF EXISTS audit_case2`, "audit_case4"],
+  ["audit_case3_old", `DROP INDEX CONCURRENTLY IF EXISTS audit_case3`, "audit_case4"],
   ["audit_case_added", `CREATE INDEX CONCURRENTLY IF NOT EXISTS audit_case_added ON audit_log(firm_id, (detail->>'id')) WHERE action='case_added'`],
   ["tasks_case", `CREATE INDEX CONCURRENTLY IF NOT EXISTS tasks_case ON tasks(case_id)`],
   ["events_case", `CREATE INDEX CONCURRENTLY IF NOT EXISTS events_case ON events(case_id)`],
