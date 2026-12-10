@@ -632,6 +632,15 @@ ALTER TABLE inbound_emails ADD COLUMN IF NOT EXISTS unlinked_case_ids INT[];
 -- a duplicate case merged into another is kept, Closed and emptied, pointing at the case it went into (nothing is ever destroyed)
 ALTER TABLE cases ADD COLUMN IF NOT EXISTS merged_into INT REFERENCES cases(id) ON DELETE SET NULL;
 -- one waiting question per cause # per decider (two emails at the same moment can't make two)
+-- "taken" (Dec 9 review): the decider's case can't take the cause # because another attorney's case has it; a firm admin sees it
+-- and can merge. other_case_id = that other case.
+ALTER TABLE court_link_suggestions ADD COLUMN IF NOT EXISTS other_case_id INT REFERENCES cases(id) ON DELETE SET NULL;
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='court_link_suggestions_status_check' AND pg_get_constraintdef(oid) LIKE '%taken%') THEN
+    ALTER TABLE court_link_suggestions DROP CONSTRAINT IF EXISTS court_link_suggestions_status_check;
+    ALTER TABLE court_link_suggestions ADD CONSTRAINT court_link_suggestions_status_check CHECK (status IN ('pending','linked','new','dismissed','assigned','taken','settled'));
+  END IF;
+END $$;
 CREATE UNIQUE INDEX IF NOT EXISTS court_link_pending1 ON court_link_suggestions(firm_id, upper(cause_no), COALESCE(user_id, 0)) WHERE status = 'pending';
 -- the case a merged case finally went into (follows a chain of merges, at most 10 steps); NULL when it wasn't merged
 CREATE OR REPLACE FUNCTION tcd_merged_target(cid INT) RETURNS INT AS $$

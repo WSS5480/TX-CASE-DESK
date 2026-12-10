@@ -3,7 +3,11 @@ const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
 const ordn = n => n + (n === 1 ? "st" : n === 2 ? "nd" : n === 3 ? "rd" : "th"); // 1st..15th
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-function toast(m) { const t = $("#toast"); t.textContent = m; t.style.display = "block"; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = "none", 3000); }
+// the toast shows the words (on phones at most 2 lines); #toastLive gives screen readers the whole message
+// err: an error message is shown in full (no 2-line cap on phones), stays 6 s, and a tap closes it
+function toast(m, err) { const t = $("#toast"), l = $("#toastLive"); t.replaceChildren(Object.assign(document.createElement("span"), { className: "tx", textContent: m })); t.title = m; if (l) l.textContent = m;
+  t.classList.toggle("err", !!err); t.onclick = err ? () => { clearTimeout(t._h); t.classList.remove("on", "err"); } : null;
+  t.classList.add("on"); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("on", "err"), err ? 6000 : 3000); }
 
 async function api(path, opts = {}) {
   const res = await fetch(path, { method: opts.method || "GET", headers: { "Content-Type": "application/json", "X-Requested-With": "tcd" }, body: opts.body ? JSON.stringify(opts.body) : undefined, credentials: "same-origin" });
@@ -496,7 +500,7 @@ function queueCards(qd) {
       <div class="brk" style="font-size:14px;margin-top:6px">${esc(m.preview)}</div>
       <div class="row" style="margin-top:10px"><button type="button" class="btn sm" data-qa="assign">Assign</button><button type="button" class="btn sm ghost" data-qa="open">Open email</button><button type="button" class="btn sm ghost" data-qa="dismiss">Not a court notice</button></div>
       <form class="qf" hidden style="margin-top:10px"><div class="grid">
-        <div><label>What is it?</label><select name="what"><option value="new"${m.notice.cause_no ? " selected" : ""}>A new case — add it</option><option value="link">A case already in the app</option><option value="send"${m.notice.cause_no ? "" : " selected"}>Just send it to an attorney</option></select></div>
+        <div><label>What is it?</label><select name="what"><option value="new"${m.notice.cause_no ? " selected" : ""}>A new case — add it</option><option value="link">A case already in the app</option>${m.notice.cause_no ? `<option value="pre">A case not filed yet — it gets this cause #</option>` : ""}<option value="send"${m.notice.cause_no ? "" : " selected"}>Just send it to an attorney</option></select></div>
         <div data-w="new send"><label>Attorney</label><select name="attorney"><option value="">Pick…</option>${att}</select></div>
         <div data-w="new"><label>Cause #</label><input name="cause_no" value="${esc(m.notice.cause_no)}"></div>
         <div data-w="new link"><label>County</label><select name="county"><option value="">Pick…</option>${(META.counties || []).map(c => `<option${c === m.notice.county ? " selected" : ""}>${esc(c)}</option>`).join("")}</select></div>
@@ -514,6 +518,13 @@ function wireQueue(qd, after) {
     card.querySelector("[data-qa=open]").onclick = () => emailView(id);
     card.querySelector("[data-qa=dismiss]").onclick = async e => { const b = e.currentTarget; if (!b.dataset.sure) { b.dataset.sure = 1; b.textContent = "Tap again to remove"; return; } try { await api(`/api/court-queue/${id}/dismiss`, { method: "POST" }); toast("Removed"); after(); } catch (x) { fail(x); } };
     f.onsubmit = async e => { e.preventDefault(); const w = f.what.value, er = f.querySelector(".err"); er.textContent = "";
+      // a case added before filing: pick it, see what happens (cause #, county), then assign (Dec 9 review)
+      if (w === "pre") return pickCase({ title: "Which case is it?", note: `Court notice for <b>${esc(m.notice.cause_no)}</b>${m.notice.style ? " · " + esc(m.notice.style) : ""}. The case you pick gets this cause # and the notice.`,
+        onPick: async c => {
+          const go = mc => api(`/api/court-queue/${id}/assign`, { method: "POST", body: { case_id: c.id, move_county: mc } });
+          try { await go(false); closeSheet(); toast("Assigned — cause # " + m.notice.cause_no + " added to the case"); after(); }
+          catch (x) { if (!/move the case/.test(x.message)) throw x;
+            confirmSheet("Move the case?", `<p style="margin:0">${esc(x.message)}</p>`, "Assign and move it", async () => { await go(true); closeSheet(); toast("Assigned — the case moved county and got the cause #"); after(); }); } } });
       const body = w === "link" ? { link_cause: f.link_cause.value, county: f.county.value } : { attorney: +f.attorney.value || 0, ...(w === "new" ? { create: { cause_no: f.cause_no.value, county: f.county.value, style: f.style.value, court: m.notice.court, next_setting: m.notice.next_setting } } : {}) };
       try { const r = await api(`/api/court-queue/${id}/assign`, { method: "POST", body }); toast(r.created ? "Case added and assigned" : "Assigned"); after(); } catch (x) { er.textContent = x.message; } };
   });
@@ -713,7 +724,7 @@ function fail(err) {
   if (err.status === 401) { me = null; return authView("login", "Session ended — sign in again."); }
   if (err.code === "CHANGE_PW") return changePwView(true);
   if (err.code === "PLAN_EXPIRED" || err.code === "FIRM_OFF") return subWall(err);
-  toast(err.message);
+  toast(err.message, true);
 }
 
 // ---------------- pending cases ----------------

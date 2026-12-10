@@ -17,8 +17,9 @@ const lc = s => String(s || "").toLowerCase();
 const countyOf = v => COUNTIES.find(x => x.toLowerCase() === String(v || "").trim().toLowerCase().replace(/\s+county$/, "")) || null;
 // accent-insensitive search (Dec 9 review): "Pena" finds "Peña". translate() works on any Postgres (no extension needed).
 const ACC = "áàâäãåéèêëíìîïóòôöõúùûüñçý", PLAIN = "aaaaaaeeeeiiiiooooouuuuncy";
-const FOLD = col => `translate(lower(COALESCE(${col},'')), '${ACC}', '${PLAIN}')`;
-const fold = v => String(v || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+// hyphens and spaces count the same ("munoz hernandez" finds "Muñoz-Hernández"; "c 1234" finds "C-1234")
+const FOLD = col => `regexp_replace(translate(lower(COALESCE(${col},'')), '${ACC}-_', '${PLAIN}  '), '\\s+', ' ', 'g')`;
+const fold = v => String(v || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[-_\s]+/g, " ").trim();
 const shownCause = v => String(v || "").replace(/^MERGED-\d+-/, "");   // a merged case's cause # as the court gave it
 const label = c => c ? `${c.style || "Untitled case"}${c.cause_no && !isPre(c.cause_no) ? " (" + shownCause(c.cause_no) + ")" : ""}` : "";
 const err = (status, error, extra = {}) => Object.assign(new Error(error), { status, reply: { error, ...extra } });
@@ -181,7 +182,19 @@ async function link(req, { emailId, caseId, sugId = null, strict = true, move = 
         if (!countyDiff || strict) {   // a plain attach never fills in a cause # from another county
           const newCounty = countyDiff ? n.county : c.county;
           const other = (await db.query("SELECT id, style, cause_no FROM cases WHERE firm_id=$1 AND upper(cause_no)=$2 AND id<>$3 AND lower(county) = lower($4) LIMIT 1", [F, cause, c.id, newCounty])).rows[0];
-          if (other && strict) throw err(409, `Cause # ${cause} is already on another case${other.style ? " (" + other.style + ")" : ""}. Open this case and use "Merge into another case" to combine them.`, { code: "CAUSE_TAKEN" });
+          if (other && strict) {
+            // a case this person can't open: never name it. The question is closed as "taken" (not "not a case email", so later
+            // questions still come) and waits for a firm admin, who sees both cases and can merge them (Dec 9 review).
+            if (!(await caseSeen(user, other.id, db))) {
+              const msg = `Another attorney's case already has cause # ${cause}. Ask a firm admin to merge.`;
+              if (dry || !s) { if (dry) { await db.query("ROLLBACK"); return { dry: true, taken: true, message: msg, case_id: c.id, case_label: label(c) }; } throw err(409, msg, { code: "CAUSE_TAKEN_OTHER" }); }
+              await db.query("UPDATE court_link_suggestions SET status='taken', case_id=$2, other_case_id=$3, decided_by=$4, decided_at=now() WHERE id=$1", [s.id, c.id, other.id, user.id]);
+              await db.query("COMMIT");
+              await audit(req, "court_link_taken", { suggestion: s.id, case: c.id, other: other.id, cause_no: cause });
+              throw Object.assign(err(409, msg + " It's been sent to your firm admin.", { code: "CAUSE_TAKEN_OTHER", sent: true }), { committed: true });
+            }
+            throw err(409, `Cause # ${cause} is already on another case${other.style ? " (" + other.style + ")" : ""}. Open this case and use "Merge into another case" to combine them.`, { code: "CAUSE_TAKEN" });
+          }
           if (!other) { setCause = true; if (countyDiff) countyTo = newCounty; }
         }
       } else if (strict) throw err(409, `This case already has cause # ${c.cause_no}. If the court email is about a different case, choose "It's a new case".`, { code: "CAUSE_DIFFERENT" });
@@ -365,6 +378,43 @@ async function merge(req, srcId, tgtId, audit) {
   return out;
 }
 
+// ---------- a merged case is read-only (Dec 9 review) ----------
+// Every write that touches a case — by /api/cases/<id>/…, by a record of that case (conversation, date, to-do, time, document,
+// invoice, discovery), or by case_id in the body — is refused when the case was merged into another. The one exception:
+// turning off a leftover client / co-counsel link.
+const BY_RECORD = [
+  [/^\/api\/cases\/(\d{1,9})(?:\/|$)/, null],
+  [/^\/api\/convos\/(\d{1,9})(?:\/|$)/, "SELECT case_id FROM case_convos WHERE id=$1"],
+  [/^\/api\/events\/(\d{1,9})(?:\/|$)/, "SELECT case_id FROM events WHERE id=$1"],
+  [/^\/api\/tasks\/(\d{1,9})(?:\/|$)/, "SELECT case_id FROM tasks WHERE id=$1"],
+  [/^\/api\/time\/(\d{1,9})(?:\/|$)/, "SELECT case_id FROM time_entries WHERE id=$1"],
+  [/^\/api\/documents\/(\d{1,9})(?:\/|$)/, "SELECT case_id FROM documents WHERE id=$1"],
+  [/^\/api\/invoices\/(\d{1,9})(?:\/|$)/, "SELECT case_id FROM invoices WHERE id=$1"],
+  [/^\/api\/discovery\/items\/(\d{1,9})(?:\/|$)/, "SELECT s.case_id FROM discovery_items i JOIN discovery_sets s ON s.id=i.set_id WHERE i.id=$1"],
+  [/^\/api\/discovery\/(\d{1,9})(?:\/|$)/, "SELECT case_id FROM discovery_sets WHERE id=$1"],
+];
+const ALLOWED_ON_MERGED = [/^\/api\/cases\/\d+\/links\/\d+\/revoke$/];
+async function mergedWrite(user, method, path, body) {
+  // the path as Express routes it: case-insensitive, %-decoded, repeated slashes collapsed (so /API/Cases/%31… can't slip past)
+  try { path = decodeURIComponent(String(path || "")); } catch (e) { path = String(path || ""); }
+  path = path.toLowerCase().replace(/\/{2,}/g, "/");
+  if (["GET", "HEAD", "OPTIONS"].includes(method) || !path.startsWith("/api/") || ALLOWED_ON_MERGED.some(re => re.test(path))) return null;
+  const ids = [];
+  for (const [re, sqlText] of BY_RECORD) { const m = path.match(re); if (!m) continue;
+    if (!sqlText) ids.push(+m[1]); else { const r = (await q(sqlText, [+m[1]])).rows[0]; if (r && r.case_id) ids.push(+r.case_id); }
+    break; }
+  if (body && typeof body === "object" && /^\d{1,9}$/.test(String(body.case_id ?? ""))) ids.push(+body.case_id);
+  if (!ids.length) return null;
+  const c = (await q("SELECT id, tcd_merged_target(id) AS into FROM cases WHERE id = ANY($1::int[]) AND firm_id=$2 AND merged_into IS NOT NULL LIMIT 1", [ids, user.firm_id])).rows[0];
+  if (!c) return null;
+  // someone who can't open the merged case gets the route's own "Not found", never a hint that it exists or was merged
+  const sp = [c.id, user.firm_id];
+  if (!(await q(`SELECT 1 FROM cases c WHERE c.id=$1 AND c.firm_id=$2 AND ${access.caseCond(user, "c", sp)}`, sp)).rowCount) return null;
+  const tp = [c.into || 0, user.firm_id];
+  const t = c.into && (await q(`SELECT c.style, c.cause_no FROM cases c WHERE c.id=$1 AND c.firm_id=$2 AND ${access.caseCond(user, "c", tp)}`, tp)).rows[0];
+  return { error: `This case was merged into ${t ? label(t) : "another case"} — work in that case.`, code: "MERGED", into: t ? c.into : null };
+}
+
 // ---------- routes ----------
 function mount(app, { requireAuth, wrap, audit }) {
   const send = (res, e) => { if (e.reply) return res.status(e.status || 400).json(e.reply); throw e; };
@@ -384,7 +434,19 @@ function mount(app, { requireAuth, wrap, audit }) {
   // Today: this person's questions (a firm admin: the whole firm's), and for an admin the attorneys a new case can go to
   app.get("/api/court-links", requireAuth, wrap(async (req, res) => {
     const attorneys = req.user.role === "admin" ? (await q("SELECT id, name FROM users WHERE firm_id=$1 AND active AND role = ANY($2) ORDER BY name", [req.user.firm_id, LAWYER_ROLES])).rows : [];
-    res.json({ suggestions: await pending(req.user), attorneys });
+    // a firm admin also sees questions closed as "taken": an attorney's case before filing vs. another attorney's case that
+    // already has the cause # — merge them (from the first case's page) or mark it done
+    const taken = req.user.role === "admin" ? (await q(`SELECT s.id, s.cause_no, s.decided_at, d.name AS who, a.id AS a_id, a.style AS a_style, a.county AS a_county, ua.name AS a_att,
+        b.id AS b_id, b.style AS b_style, b.county AS b_county, ub.name AS b_att
+      FROM court_link_suggestions s JOIN cases a ON a.id=s.case_id JOIN cases b ON b.id=s.other_case_id LEFT JOIN users d ON d.id=s.decided_by LEFT JOIN users ua ON ua.id=a.user_id LEFT JOIN users ub ON ub.id=b.user_id
+      WHERE s.firm_id=$1 AND s.status='taken' AND a.merged_into IS NULL AND a.stage IS DISTINCT FROM 'Closed' AND (a.cause_no ~* '^PRE-' OR btrim(a.cause_no)='') ORDER BY s.decided_at DESC LIMIT 20`, [req.user.firm_id])).rows : [];
+    res.json({ suggestions: await pending(req.user), attorneys, taken });
+  }));
+  app.post("/api/court-links/:id/settle", requireAuth, wrap(async (req, res) => {
+    if (req.user.role !== "admin") return res.status(403).json({ error: "Only a firm admin can do this." });
+    const r = await q("UPDATE court_link_suggestions SET status='settled', decided_by=$3, decided_at=now() WHERE id=$1 AND firm_id=$2 AND status='taken' RETURNING id", [+req.params.id || 0, req.user.firm_id, req.user.id]);
+    if (!r.rowCount) return res.status(404).json({ error: "Not found" });
+    await audit(req, "court_link_settled", { suggestion: r.rows[0].id }); res.json({ ok: true });
   }));
   // search the cases this person can see, by client / party name, style or cause # (accents ignored: "Pena" finds "Peña")
   app.get("/api/court-links/find", requireAuth, wrap(async (req, res) => {
@@ -482,4 +544,4 @@ function mount(app, { requireAuth, wrap, audit }) {
   }));
 }
 
-module.exports = { mount, candidates, pendingFor, dismissedFor, suggestFor, emailCond, emailSeen, nameTokens, scoreNames, courtHandler };
+module.exports = { mount, link, mergedWrite, candidates, pendingFor, dismissedFor, suggestFor, emailCond, emailSeen, nameTokens, scoreNames, courtHandler };

@@ -387,6 +387,13 @@ app.use("/api/cases/:id", wrap(async (req, res, next) => {
   if (!(await q(`SELECT 1 FROM cases c WHERE c.id=$1 AND c.firm_id=$2 AND ${cond}`, p)).rowCount) return res.status(404).json({ error: "Case not found" });
   next();
 }));
+// a case merged into another is read-only: every write that touches it is refused (courtlink.js mergedWrite, Dec 9 review)
+app.use(wrap(async (req, res, next) => {
+  if (["GET", "HEAD", "OPTIONS"].includes(req.method) || !/^\/+api\//i.test(req.path) || !req.session || !req.session.uid || !req.session.mfa) return next();
+  const u = await loadUser(req.session.uid); if (!u) return next();
+  const stop = await require("./courtlink").mergedWrite(u, req.method, req.path, req.body);
+  return stop ? res.status(400).json(stop) : next();
+}));
 // ---------- firm profile + logo (admin) and each person's own profile ----------
 const pclean = (v, n) => String(v ?? "").replace(/[\u0000-\u001f\u007f]+/g, m => (m.includes("\n") ? "\n" : " ")).trim().slice(0, n);
 const okEmail = e => !e || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e);
@@ -1086,6 +1093,17 @@ app.post("/api/court-queue/:id/assign", requireAuth, needHandler, wrap(async (re
     if (!c.owner_active) return res.status(400).json({ error: `That case's attorney${c.owner_name ? " (" + c.owner_name + ")" : ""} no longer has an active account. Send it to an attorney instead, and reassign the case in Cases.` });
     if (!["admin", "partner", "manager", "attorney"].includes(c.owner_role)) return res.status(400).json({ error: `That case is led by ${c.owner_name || "someone"}, who isn't an attorney. Send it to an attorney instead, or change the case's lead attorney in Cases.` });
     owner = c.user_id; caseId = c.id;
+    // a case added before filing (PRE-): it gets the notice's cause #, with the same rules as linking on Today (county check:
+    // "move the case to … County?" until move_county; a cause # already on another case is refused) — Dec 9 review
+    const cause = String((e.parsed || {}).cause_no || ((e.causes || []).length === 1 ? e.causes[0] : "")).toUpperCase();
+    if (/^PRE-/i.test(c.cause_no || "") && cause && await caseSeen(req.user, c.id)) {
+      let r; try { r = await require("./courtlink").link(req, { emailId: e.id, caseId: c.id, strict: true, moveCounty: b.move_county === true, audit }); }
+      catch (x) { if (x.reply) return res.status(x.status || 400).json(x.reply); throw x; }
+      await q("UPDATE inbound_emails SET user_id=COALESCE(user_id,$3), routed='manual', assigned_by=$2, assigned_at=now(), read_at=NULL WHERE id=$1", [e.id, req.user.id, owner]);
+      await q("UPDATE court_link_suggestions SET status='assigned', case_id=$3, decided_by=$4, decided_at=now() WHERE firm_id=$1 AND email_id=$2 AND status='pending'", [fid, e.id, caseId, req.user.id]);
+      await audit(req, "court_notice_assigned", { email: e.id, to: owner, case: caseId, created: false, cause_set: r.cause_set });
+      return res.json({ ok: true, owner, case_id: caseId, created: false, cause_set: r.cause_set });
+    }
   } else {
     const a = (await q("SELECT id FROM users WHERE id=$1 AND firm_id=$2 AND active AND role IN ('admin','partner','manager','attorney')", [+b.attorney || 0, fid])).rows[0];
     if (!a) return res.status(400).json({ error: "Pick the attorney." });

@@ -72,7 +72,8 @@ async function build(user, caseId) {
     if (s.sent_at) add("discovery", s.sent_at, "Responses served: " + clip(s.response_title || s.title, 160), s.sent_to ? "To " + clip(s.sent_to, 160) : "", by(s.sent_by), { sec: "discovery" });
   }
   for (const ch of changes.rows) {
-    const v = x => ch.field === "attorney" ? (x ? by(+x) : "") : x;
+    // a merged case's freed cause # is stored as MERGED-<id>-<cause>: shown as "(merged) <cause>" (courtlink.js)
+    const v = x => ch.field === "attorney" ? (x ? by(+x) : "") : ch.field === "cause_no" && /^MERGED-\d+-/.test(String(x || "")) ? "(merged) " + String(x).replace(/^MERGED-\d+-/, "") : x;
     add("changes", ch.at, `${FIELD[ch.field] || ch.field}: ${clip(v(ch.new_value), 140) || "cleared"}`, ch.old_value ? "Was " + clip(v(ch.old_value), 140) : "", ch.user_id ? by(ch.user_id) : SRC, null);
   }
   for (const a of audits.rows) {

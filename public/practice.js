@@ -107,6 +107,10 @@
   const linked = r => `Linked${r.cause_set ? " — cause # " + r.cause_set + " added to the case" : ""}${r.county_moved ? " (moved to " + r.county_moved + " County)" : ""}${r.emails > 1 ? ` · ${r.emails} court emails` : ""}`;
   async function clConfirmLink(s, c, after) {
     const d = await api(`/api/court-links/${s.id}/link`, { method: "POST", body: { case_id: c.id, dry: true } });
+    // the cause # is on another attorney's case this person can't open: send it to the firm admin (who can merge)
+    if (d.taken) return confirmSheet("Send to your firm admin?", `<p style="margin:0">${esc(d.message)}</p><p class="mute" style="margin:8px 0 0">The question closes here and your firm admin sees both cases.</p>`, "Send to firm admin", async () => {
+      try { await api(`/api/court-links/${s.id}/link`, { method: "POST", body: { case_id: c.id } }); } catch (x) { if (!/sent to your firm admin/.test(x.message)) throw x; }
+      closeSheet(); toast("Sent to your firm admin"); after({}); });
     confirmSheet("Link this court email?", `<p style="margin:0">Link the court email for <b>${esc(s.cause_no)}</b> to <b>${esc(d.case_label)}</b>?</p>
       ${d.cause_set ? `<p style="margin:8px 0 0">The case gets cause # <b>${esc(d.cause_set)}</b>${d.emails > 1 ? ` and all ${d.emails} court emails for it` : " and this email"}, and its court dates.</p>` : ""}
       ${d.county_change ? `<p class="cowarn" style="margin:8px 0 0">The court email is from <b>${esc(d.county_change.to)} County</b>; this case is in ${esc(d.county_change.from)} County. Linking moves the case to ${esc(d.county_change.to)} County.</p>` : ""}`,
@@ -165,7 +169,7 @@
     const [ps, cos] = await Promise.all([firmToggle() ? loadPeople().catch(() => []) : [], loadCounties()]);
     const hid = new Set((me.prefs && me.prefs.today_hidden) || []);
     let d, cs, ib, cl; try { [d, cs, ib, cl] = await Promise.all([api("/api/dashboard?" + qs()), isLawyer() ? loadCases() : Promise.resolve([]), api("/api/inbox").catch(() => ({ emails: [], unread: 0 })), me.dev_view ? { suggestions: [] } : api("/api/court-links").catch(() => ({ suggestions: [] }))]); } catch (e) { return fail(e); }
-    const sug = cl.suggestions || []; clAttorneys = cl.attorneys || [];
+    const sug = cl.suggestions || [], tk = cl.taken || []; clAttorneys = cl.attorneys || [];
     const t = d.today, hr = new Date().getHours(), first = String(me.name || "").split(/\s+/)[0];
     const longDate = new Date(t + "T12:00:00").toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric", year: "numeric" });
     const courtToday = d.upcoming.filter(i => i.date === t && i.kind === "hearing");
@@ -201,6 +205,10 @@
         ${cos.length > 1 || pf.county ? countySelect(cos, pf.county) : ""}
         <button type="button" class="btn ghost" id="tdCust">Customize</button></div></div>
       ${d.court_queue ? `<div class="banner"><span>${ic("inbox", 18)}<b>${d.court_queue} court notice${d.court_queue === 1 ? "" : "s"} need${d.court_queue === 1 ? "s" : ""} assigning</b><span class="mute">from the shared court inbox</span></span><button type="button" class="btn sm" data-court>Assign</button></div>` : ""}
+      ${tk.length ? `<section class="box" id="tdTaken" aria-labelledby="tdTakenH"><div class="bh"><h2 id="tdTakenH">Court emails for a firm admin <span class="mute" style="font-weight:400">${tk.length}</span></h2></div>
+        ${tk.map(t => `<div class="clrow" data-tk="${t.id}"><p><b>${esc(t.who || "An attorney")}</b> says the court email for <b>${esc(t.cause_no)}</b> is about <b>${esc(t.a_style || "their case")}</b>${t.a_att ? ` (${esc(t.a_att)})` : ""}, but <b>${esc(t.b_style || "another case")}</b>${t.b_att ? ` (${esc(t.b_att)})` : ""} already has that cause #.</p>
+          <div class="mute">If they're the same matter, open the first case and merge it into the other.${t.a_county && t.b_county && t.a_county !== t.b_county ? ` They're in different counties (${esc(t.a_county)}, ${esc(t.b_county)}).` : ""}</div>
+          <div class="clbtns"><button type="button" class="btn sm" data-case="${t.a_id}">Open ${esc(short(t.a_style || "the case", 28))}</button><button type="button" class="btn sm ghost" data-case="${t.b_id}">Open ${esc(short(t.b_style || "the other case", 28))}</button><button type="button" class="btn sm ghost" data-tk-done>Done</button></div></div>`).join("")}</section>` : ""}
       ${sug.length ? `<section class="box" id="tdLink" aria-labelledby="tdLinkH"><div class="bh"><h2 id="tdLinkH">Court email${sug.length === 1 ? "" : "s"} to match to a case <span class="mute" style="font-weight:400">${sug.length}</span></h2></div>${sug.map((x, i) => i < 3 || tdAllCl ? clRow(x) : "").join("")}
         ${sug.length > 3 && !tdAllCl ? `<div style="padding:4px 18px 14px"><button type="button" class="btn sm ghost" id="tdClAll" style="min-height:44px">See all ${sug.length}</button></div>` : ""}</section>` : ""}
       <div class="cols"><div class="cmain">
@@ -228,6 +236,7 @@
     $$("#app [data-card]").forEach(el => { if (hid.has(el.dataset.card)) el.remove(); });
     if ($("#tdBrief") && window.assistBrief) assistBrief($("#tdBrief"));
     if ($("#tdLink")) wireCl($("#tdLink"), sug, () => todayView());
+    $$("#tdTaken [data-tk-done]").forEach(b => b.onclick = async () => { try { await api(`/api/court-links/${b.closest("[data-tk]").dataset.tk}/settle`, { method: "POST" }); toast("Done"); todayView(); } catch (e) { fail(e); } });
     if ($("#tdClAll")) $("#tdClAll").onclick = () => { tdAllCl = true; todayView(); };
     if (!$("#app .cmain").children.length && !$("#app .cside").children.length) $("#app .cmain").innerHTML = `<div class="card mute">Everything is hidden. Tap Customize to choose what you see here.</div>`;
     $("#tdCust").onclick = () => openSheet("Choose what you see on Today", `<p class="mute" style="margin:0">Saved to your sign-in, so it's the same on your phone and computer.</p>
@@ -732,6 +741,9 @@
     if (hub.id !== id) { hub.id = id; hub.sec = "overview"; }
     const SECS = [["overview", "Overview"], ["talk", "Conversations", cv.convos.filter(x => !x.deleted).length], ["activity", "Activity log"], ["dates", "Dates", r.events.filter(e => e.date >= t && !e.done).length], ["people", "People", r.contacts.length], ["tasks", "Tasks", r.tasks.filter(x => !x.done).length], ["docs", "Documents", r.documents.length], ["discovery", "Discovery", dsc.sets.filter(x => x.status !== "sent").length || null]];
     if (isLawyer()) SECS.push(["law", "Case law"], ["billing", "Time & billing"]);
+    // a merged case is read-only (Dec 9 review): only its Activity log, under the "merged into … Open that case" banner
+    const mergedCase = !!c.merged_into;
+    if (mergedCase) { SECS.splice(0, SECS.length, ["activity", "Activity log"]); if (hub.sec !== "activity") hub.sec = "activity"; }
     const st = c.status || "Open", stCls = /closed|dismiss|dispos/i.test(st) ? "k" : /new/i.test(st) ? "n" : "g";
     const up = r.events.filter(e => e.date >= t && !e.done), nextH = up.find(e => e.kind === "hearing");
     const openTasks = r.tasks.filter(x => !x.done);
@@ -741,7 +753,7 @@
     const qaBtns = [["date", "Add date", "calendar"], ["task", "Add task", "tasks"], ["draft", "Draft", "file"], isLawyer() ? ["time", "Log time", "clock"] : ["people", "People", "clients"]];
     const nh = nextH ? new Date(nextH.date + "T12:00:00") : null;
     if (__v !== viewSeq) return;   // the person already opened another screen
-    $("#app").innerHTML = `<div class="ld">${clist(cs, id)}<div class="cdet">
+    $("#app").innerHTML = `<div class="ld">${clist(cs, id)}<div class="cdet${mergedCase ? " is-merged" : ""}">
       <nav class="crumb" aria-label="Breadcrumb"><button type="button" id="bk">${esc(back)}</button>${ic("chev", 14, 2)}<span>${esc(c.style || c.cause_no)}</span></nav>
       <button type="button" class="btn sm ghost phone-back" id="bk2">${ic("back", 16, 2)}${esc(back)}</button>
       <div class="chead"><div style="min-width:0"><h1 class="pt">${esc(c.style || c.cause_no)}</h1>
@@ -909,6 +921,9 @@
           // confirm in place: "Give this case cause # X and attach the email?"
           el.querySelector("[data-lb-go]").onclick = async e => { const btn = e.currentTarget, okBox = el.querySelector("[data-lb-ok]"), er = el.querySelector(".err"); btn.disabled = true; er.textContent = "";
             let d; try { d = await api(`/api/cases/${c.id}/link-email`, { method: "POST", body: { ...body, dry: true } }); } catch (x2) { er.textContent = x2.message; btn.disabled = false; return; }
+            if (d.taken) { okBox.innerHTML = `<div class="cobox" style="margin-top:8px"><p style="margin:0">${esc(d.message)}</p>${x.kind === "suggestion" ? `<div class="cobtns"><button type="button" class="btn" data-lb-send>Send to firm admin</button></div>` : ""}</div>`;
+              const sb = okBox.querySelector("[data-lb-send]"); if (sb) sb.onclick = async () => { sb.disabled = true; try { await api(`/api/cases/${c.id}/link-email`, { method: "POST", body }); } catch (x3) { if (!/sent to your firm admin/.test(x3.message)) { er.textContent = x3.message; sb.disabled = false; return; } } toast("Sent to your firm admin"); caseHub(c.id); };
+              return; }
             okBox.innerHTML = `<div class="cobox" style="margin-top:8px"><p style="margin:0">${d.cause_set ? `Give this case cause # <b>${esc(d.cause_set)}</b> and attach ${d.emails > 1 ? `the ${d.emails} court emails for it` : "the email"}?` : "Attach the email to this case?"}</p>
               ${d.county_change ? `<p class="cowarn" style="margin:6px 0 0">The court email is from ${esc(d.county_change.to)} County; this case moves from ${esc(d.county_change.from)} County to ${esc(d.county_change.to)} County.</p>` : ""}
               <div class="cobtns"><button type="button" class="btn" data-lb-yes>Yes, link it</button><button type="button" class="btn ghost" data-lb-no>Cancel</button></div></div>`;
