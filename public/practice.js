@@ -468,7 +468,7 @@
       <details class="card"><summary>Import contacts or cases from Clio, MyCase or PracticePanther</summary><div style="margin-top:8px">
         <p class="mute">Export a CSV from your old system and paste or upload it. Columns are matched by name (Name / First Name / Last Name, Email, Phone, Company…).</p>
         <label>What's in the file</label><select id="imWhat"><option value="contacts">Contacts</option><option value="matters">Matters / cases</option></select>
-        <div id="imCounty" hidden><label>County for these cases</label><select id="imCo">${me.counties.map(c => `<option>${esc(c)}</option>`).join("")}</select></div>
+        <div id="imCounty" hidden><label>County for these cases</label><select id="imCo">${countyOptions((me.counties || []).length === 1 ? me.counties[0] : "", "Pick a county")}</select></div>
         <input type="file" id="imFile" accept=".csv,text/csv" style="margin-top:8px"><textarea id="imCsv" placeholder="Paste CSV here" style="margin-top:8px"></textarea>
         <div class="err" id="imErr"></div><button class="btn" id="imGo">Import</button></div></details>`;
     $("#clK").value = cl.kind;

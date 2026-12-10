@@ -163,7 +163,7 @@ async function processEmail(u, { from = "", subject = "", text, html, ext_id = n
     m.rows = keep;
     // shared inbox: the notice belongs to whoever has the case (if they still work here — otherwise it waits to be assigned)
     if (shared && m.rows.length) { const main = m.rows.find(r => r.c === parsed.cause_no && r.owner_active) || m.rows.find(r => r.owner_active); if (main) { owner = main.user_id; routed = "case"; } }
-    // New case from a court notice: create it (tracked, so it shows even outside the attorney's county list).
+    // New case from a court notice: create it, marked Tracked (it shows under Tracked cases; any Texas county is allowed).
     // From the shared inbox, only when the notice names exactly one of the firm's attorneys — otherwise it waits to be assigned.
     if (parsed.cause_no && kind === "research_alert" && !existing.some(r => r.c === parsed.cause_no) && parsed.county) {   // never a second case with the same cause #
       let who = u.id;

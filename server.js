@@ -543,7 +543,8 @@ app.patch("/api/firm/users/:id", requireAuth, requireAdmin, wrap(async (req, res
 }));
 
 // ---------- pending cases ----------
-// Rule: attorneys only see/add cases in the counties they practice in — plus cases they explicitly track.
+// A case can be in any of the 254 Texas counties (Steve, Dec 9, 2026). Who sees it is decided only by access.js
+// (role, case team, works-with). "My Counties" now only drives automatic court pulls and court-email county guessing.
 const CASE_COLS = ["county", "cause_no", "court", "style", "case_type", "filed_date", "status", "next_setting", "notes", "tracked", "watch_dates", "issues", "law_watch", "stage"];
 // The firm's own case stages, in order (the Cases list sorts by this). "Status" stays what the court says.
 const STAGES = ["Intake", "Pre-litigation", "Demand / negotiation", "Filed – pleadings", "Discovery", "Motions", "Mediation", "Trial preparation", "Trial", "Post-trial / appeal", "Settled", "Closed"];
@@ -596,8 +597,8 @@ async function closeGate(req, cur, c, db) {
 }
 app.get("/api/cases", requireAuth, wrap(async (req, res) => {
   const { view = "mine", county, type } = req.query;
-  const params = [req.user.firm_id, req.user.counties || []];
-  let where = "c.firm_id=$1 AND (c.county = ANY($2) OR c.tracked)";
+  const params = [req.user.firm_id];
+  let where = "c.firm_id=$1";
   if (!access.seesFirm(req.user)) where += " AND " + access.caseCond(req.user, "c", params);
   else if (view === "mine") { params.push(req.user.id); where += ` AND c.user_id=$${params.length}`; }
   if (view === "tracked") where += " AND c.tracked";
@@ -617,15 +618,14 @@ app.get("/api/cases", requireAuth, wrap(async (req, res) => {
   const order = byStage ? `${stPos} ${req.query.sort === "stage_desc" ? "DESC" : "ASC"} NULLS LAST, ${alertsFirst}, c.filed_date DESC NULLS LAST`
     : { style: "lower(COALESCE(NULLIF(c.style,''), c.cause_no)) ASC", updated: "c.updated_at DESC NULLS LAST" }[req.query.sort] || `${alertsFirst}, c.filed_date DESC NULLS LAST`;
   const { rows } = await q(`SELECT c.*, u.name AS attorney FROM cases c LEFT JOIN users u ON u.id=c.user_id WHERE ${where} ORDER BY ${order}, c.id DESC LIMIT 500`, params);
-  const ap = [req.user.firm_id, req.user.counties || []];
-  const al = await q(`SELECT count(*)::int n FROM cases c WHERE c.firm_id=$1 AND (c.county = ANY($2) OR c.tracked) AND c.stage IS DISTINCT FROM 'Closed' AND (c.date_alert IS NOT NULL OR c.law_alert IS NOT NULL OR c.filing_alert IS NOT NULL OR c.close_ready_at IS NOT NULL) AND ${access.seesFirm(req.user) && req.user.role !== "attorney" ? "TRUE" : access.seesFirm(req.user) ? (ap.push(req.user.id), "c.user_id=$3") : access.caseCond(req.user, "c", ap)}`, ap);
+  const ap = [req.user.firm_id];
+  const al = await q(`SELECT count(*)::int n FROM cases c WHERE c.firm_id=$1 AND c.stage IS DISTINCT FROM 'Closed' AND (c.date_alert IS NOT NULL OR c.law_alert IS NOT NULL OR c.filing_alert IS NOT NULL OR c.close_ready_at IS NOT NULL) AND ${access.seesFirm(req.user) && req.user.role !== "attorney" ? "TRUE" : access.seesFirm(req.user) ? (ap.push(req.user.id), "c.user_id=$2") : access.caseCond(req.user, "c", ap)}`, ap);
   res.json({ cases: rows, alerts: al.rows[0].n });
 }));
 app.post("/api/cases", requireAuth, wrap(async (req, res) => {
   const c = cleanCase(req.body || {});
   if (!c.cause_no && PRE_FILING.includes(c.stage)) c.cause_no = preCause();   // not filed yet
   if (!c.county || !COUNTIES.includes(c.county) || !c.cause_no) return res.status(400).json({ error: c.county ? "Add the cause #. Not filed yet? Set the stage to Intake, Pre-litigation or Demand / negotiation and leave the cause # blank." : "County is required." });
-  if (!(req.user.counties || []).includes(c.county) && !c.tracked) return res.status(403).json({ error: `${c.county} isn't one of your counties. Add it under My Counties, or mark the case as Tracked.` });
   if (c.stage === "Closed" && req.user.role !== "admin") return res.status(403).json({ error: ADMIN_CLOSE, code: "ADMIN_ONLY" });   // an old matter added as closed: firm admins only
   if (c.stage === "Closed") c.closed_why = `Added as closed by ${req.user.name}`;
   const cols = Object.keys(c);
@@ -803,7 +803,6 @@ app.post("/api/cases/import", requireAuth, wrap(async (req, res) => {
     if (!c.cause_no && PRE_FILING.includes(c.stage)) c.cause_no = preCause();   // not filed yet
     const county = COUNTIES.find(x => x.toLowerCase() === String(c.county || "").toLowerCase().replace(/\s*county$/, ""));
     if (!county || !c.cause_no) { skipped.push(`${c.cause_no || "?"}: missing county/cause #`); continue; }
-    if (!(req.user.counties || []).includes(county)) { skipped.push(`${c.cause_no}: ${county} not in your counties`); continue; }
     // a final court status in the file (Closed, Disposed…): a firm admin's import is closed; anyone else's stays active,
     // flagged for the admin's close-out by the database, without the new-case to-dos.
     // A non-admin's row with the stage Closed is treated the same way (Nov 20, 2026): imported active, flagged, no to-dos.

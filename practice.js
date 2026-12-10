@@ -7,6 +7,7 @@ const { q, isFinal } = require("./db");
 const box = require("./crypto-box");
 const deadlines = require("./deadlines");
 const access = require("./access");
+const { COUNTIES } = require("./counties");
 
 const APP = () => (process.env.APP_URL || "https://tx-case-desk.onrender.com").replace(/\/$/, "");
 const tok = () => crypto.randomBytes(18).toString("base64url");
@@ -789,7 +790,8 @@ function mount(app, { requireAuth, requireAdmin, wrap, audit }) {
     await audit(req, "import_contacts", { added, skipped }); res.json({ added, skipped });
   }));
   R.post("/import/matters", requireAuth, wrap(async (req, res) => {
-    const county = String(req.body.county || ""); if (!(req.user.counties || []).includes(county)) return res.status(400).json({ error: "Pick one of your counties for these cases." });
+    const county = COUNTIES.find(x => x.toLowerCase() === String(req.body.county || "").trim().toLowerCase().replace(/\s*county$/, ""));   // any Texas county (Dec 9, 2026)
+    if (!county) return res.status(400).json({ error: "Pick the Texas county for these cases." });
     const rows = parseCsv(String(req.body.csv || "")); if (rows.length < 2) return res.status(400).json({ error: "Paste or upload a CSV with a header row." });
     const h = rows[0].map(x => x.trim().toLowerCase());
     const ix = { cause: pick(h, ["cause number", "cause no", "cause #", "case number", "court case number", "docket number", "display number", "matter number"]),

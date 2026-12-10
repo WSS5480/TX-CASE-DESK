@@ -255,7 +255,6 @@ function start() {
   // paralegals don't lead cases, so "My cases" would be empty for one who sees the whole firm
   if (me.role === "paralegal" && me.sees_firm && me.firm_kind !== "solo" && caseF.view === "mine") caseF.view = "firm";
   api("/api/inbox").then(r => { if (r.unread !== inboxUnread) { inboxUnread = r.unread; renderNav(); } }).catch(() => {});
-  if (!me.counties.length && (tab === "cases" || tab === "today")) tab = "counties";
   shellOn(); renderNav(); renderTimer(); show();
 }
 function renderNav() {
@@ -841,19 +840,20 @@ async function casesView() {
   const __v = ++viewSeq;   // a slower, older screen load must not draw over this one
   const app = $("#app");
   app.innerHTML = `<div class="card mute">Loading cases…</div>`;
-  let data; try { data = await api(`/api/cases?${new URLSearchParams({ ...caseF, active: "1" })}`); } catch (e) { return fail(e); }
+  let data, cc; try { [data, cc] = await Promise.all([api(`/api/cases?${new URLSearchParams({ ...caseF, active: "1" })}`), api("/api/case-counties").catch(() => ({ counties: me.counties || [] }))]); } catch (e) { return fail(e); }
   const cs = data.cases;
+  // county filter: every county that has a case this person can see, plus My Counties (and the one picked, so it never vanishes)
+  const fCounties = [...new Set([...(cc.counties || []), ...(me.counties || []), ...(caseF.county ? [caseF.county] : [])])].sort();
   if (me.role === "admin" && !firmUsers) { try { firmUsers = (await api("/api/firm/users")).users; } catch (e) { firmUsers = []; } }
   if (__v !== viewSeq) return;   // the person already opened another screen
   app.innerHTML = `
   ${data.alerts ? `<div class="card" style="background:#fdf1d8;border-color:#f1dfa4"><b>${data.alerts} case alert${data.alerts === 1 ? "" : "s"}</b> (court dates, court emails, new case law, cases ready to close). <a class="link" id="seeAlerts">Show them</a></div>` : ""}
-  ${!me.counties.length ? `<div class="card"><b>Pick your counties first.</b> <span class="mute">You only see and add cases in counties you practice in.</span></div>` : ""}
-  <div class="card"><div class="mute">Your counties</div><div style="font-weight:600">${esc(me.counties.join(", ") || "None selected")}</div>
-   <div class="mute" style="margin-top:4px">Auto-pull: connect under <a class="link" id="goCourt">Court Logins</a> (live: ${esc(Object.entries(META.connectors).filter(([, v]) => v.status !== "blocked").map(([k]) => k).join(", ") || "none right now — use re:SearchTX alerts")}). Other counties: add cases below or import a CSV.</div></div>
+  <div class="card"><div class="mute">Counties for automatic court pulls and court emails</div><div style="font-weight:600">${esc(me.counties.join(", ") || "None picked")} <a class="link" id="goCounties" style="font-weight:400;font-size:14px">Change</a></div>
+   <div class="mute" style="margin-top:4px">Cases can be in any Texas county: add them below or import a CSV. Auto-pull: connect under <a class="link" id="goCourt">Court Logins</a> (live: ${esc(Object.entries(META.connectors).filter(([, v]) => v.status !== "blocked").map(([k]) => k).join(", ") || "none right now — use re:SearchTX alerts")}).</div></div>
   <div class="card"><div class="grid">
-   <div><label>Show</label><select id="v"><option value="mine">${me.sees_firm ? "My cases" : "My cases (and cases I'm on)"}</option>${me.sees_firm && me.firm_kind !== "solo" ? `<option value="firm">Whole firm (my counties)</option>` : ""}<option value="tracked">Tracked cases</option><option value="watched">Watching court dates</option><option value="alerts">Alerts (dates, filings, case law, ready to close)</option><option value="closed">Closed cases</option></select></div>
+   <div><label>Show</label><select id="v"><option value="mine">${me.sees_firm ? "My cases" : "My cases (and cases I'm on)"}</option>${me.sees_firm && me.firm_kind !== "solo" ? `<option value="firm">Whole firm</option>` : ""}<option value="tracked">Tracked cases</option><option value="watched">Watching court dates</option><option value="alerts">Alerts (dates, filings, case law, ready to close)</option><option value="closed">Closed cases</option></select></div>
    ${me.role === "admin" ? `<div><label>Attorney</label><select id="af2"><option value="">All attorneys</option>${(firmUsers || []).filter(u => u.role !== "paralegal").map(u => `<option value="${u.id}">${esc(u.name)}</option>`).join("")}</select></div>` : ""}
-   <div><label>County</label><select id="cf"><option value="">All my counties</option>${me.counties.map(c => `<option>${esc(c)}</option>`).join("")}</select></div>
+   <div><label>County</label><select id="cf"><option value="">All counties</option>${fCounties.map(c => `<option>${esc(c)}</option>`).join("")}</select></div>
    <div><label>Case type</label><select id="tf"><option value="">All types</option>${TYPES.map(t => `<option>${t}</option>`).join("")}</select></div>
    <div><label for="sf">Stage</label><select id="sf"><option value="">All stages</option>${(META.stages || []).map(t => `<option>${esc(t)}</option>`).join("")}<option value="none">No stage set</option></select></div>
    <div><label for="so">Sort by</label><select id="so"><option value="">Alerts, then newest filed</option><option value="stage">Stage (Intake → Closed)</option><option value="stage_desc">Stage (Closed → Intake)</option><option value="style">Case name A–Z</option><option value="updated">Recently updated</option></select></div></div></div>
@@ -865,6 +865,7 @@ async function casesView() {
   <div class="mute" style="margin:0 4px 8px">${cs.length} case${cs.length === 1 ? "" : "s"}</div>
   ${(/^stage/.test(caseF.sort) ? cs.map((c, i) => (i === 0 || (cs[i - 1].stage || "") !== (c.stage || "") ? `<h3 class="stgh">${esc(c.stage || "No stage set")} <span class="mute">${cs.filter(x => (x.stage || "") === (c.stage || "")).length}</span></h3>` : "") + caseCard(c)) : cs.map(caseCard)).join("") || `<div class="card mute">No cases here yet.</div>`}`;
   $("#goCourt").onclick = () => { tab = "court"; renderNav(); show(); };
+  $("#goCounties").onclick = () => nav("counties");
   if ($("#seeAlerts")) $("#seeAlerts").onclick = () => { caseF.view = "alerts"; casesView(); };
   if ($("#af2")) { $("#af2").value = caseF.attorney; $("#af2").onchange = e => { caseF.attorney = e.target.value; if (e.target.value && caseF.view === "mine") caseF.view = "firm"; casesView(); }; }
   const wa = $("#watchAll");
@@ -920,11 +921,19 @@ function caseCard(c) {
    <label style="margin-top:4px;display:flex;align-items:center;gap:8px;font-size:14px;color:var(--ink)"><input type="checkbox" data-a="lawwatch" style="width:auto" ${c.law_watch ? "checked" : ""}> Watch for new case law on these issues (checked daily)</label>
    <a class="link mute" data-a="hist" style="font-size:13px">Date history</a><div data-a="histOut"></div></div>`;
 }
+// A case can be in any of the 254 Texas counties (Dec 9, 2026): My Counties first, then every county.
+// `blank` adds a "Pick a county" first option (selected when nothing else is).
+function countyOptions(sel, blank) {
+  const mine = (me.counties || []).filter(x => (META.counties || []).includes(x)), o = x => `<option value="${esc(x)}"${sel === x ? " selected" : ""}>${esc(x)}</option>`;
+  return (blank ? `<option value=""${sel ? "" : " selected"}>${esc(blank)}</option>` : "")
+    + (mine.length ? `<optgroup label="My counties">${mine.map(o).join("")}</optgroup><optgroup label="All Texas counties">${(META.counties || []).map(x => mine.includes(x) && sel === x ? `<option value="${esc(x)}">${esc(x)}</option>` : o(x)).join("")}</optgroup>`
+      : (META.counties || []).map(o).join(""));
+}
 function caseForm(c) {
   const v = k => esc(c?.[k] ?? "");
-  const counties = c ? [c.county] : me.counties;
+  const defCounty = c ? c.county : (me.counties || []).length === 1 ? me.counties[0] : "";
   return `<form><div class="grid">
-   <div><label>County</label><select name="county" ${c ? "disabled" : ""}>${counties.map(x => `<option ${c?.county === x ? "selected" : ""}>${esc(x)}</option>`).join("")}</select></div>
+   <div><label for="cfCo${c ? c.id : ""}">County</label><select name="county" id="cfCo${c ? c.id : ""}" ${c ? "disabled" : ""}>${c ? `<option selected>${esc(c.county)}</option>` : countyOptions(defCounty, "Pick a county")}</select></div>
    <div><label for="cfStage${c ? c.id : ""}">Stage</label><select name="stage" id="cfStage${c ? c.id : ""}"${c?.stage === "Closed" ? ` disabled aria-describedby="cfStageN${c.id}"` : ""}><option value="">Choose a stage</option>${(META.stages || []).filter(t => t !== "Closed" || c?.stage === "Closed" || (!c && me.role === "admin")).map(t => `<option ${c?.stage === t ? "selected" : ""}>${esc(t)}</option>`).join("")}</select>${c?.stage === "Closed" ? `<div class="mute" id="cfStageN${c.id}" style="font-size:12.5px;margin-top:2px">${me.role === "admin" ? "Reopen it from the case card or the case page." : "Closed. Only a firm admin can reopen it."}</div>` : c ? `<div class="mute" style="font-size:12.5px;margin-top:2px">To close: open the case${me.role === "admin" ? " and pick Closed" : " (firm admin only)"}.</div>` : ""}</div>
    <div><label>Cause #${c && /^PRE-/.test(c.cause_no) ? " (add it once filed)" : c ? "" : " (blank if not filed yet)"}</label><input name="cause_no" value="${c && /^PRE-/.test(c.cause_no) ? "" : v("cause_no")}" ${c && !/^PRE-/.test(c.cause_no) ? "disabled" : ""} placeholder="${c && /^PRE-/.test(c.cause_no) ? "Not filed yet" : "e.g. C-1234-26-G"}"></div>
    <div class="full"><label>Style (e.g. Smith v. Jones)</label><input name="style" value="${v("style")}"></div>
@@ -935,7 +944,7 @@ function caseForm(c) {
    <div class="full"><label>Next setting</label><input name="next_setting" value="${v("next_setting")}" placeholder="2026-11-18 – Hearing on MTC"></div>
    <div class="full"><label>Issues (comma-separated — used for case-law analysis)</label><input name="issues" value="${v("issues")}" placeholder="slip and fall, constructive notice, grocery store"></div>
    <div class="full"><label>Notes</label>${richEditor("notes", c?.notes || "")}</div>
-   ${c ? "" : `<div class="full"><label><input type="checkbox" name="tracked" style="width:auto"> Track this case</label></div>`}
+   ${c ? "" : `<div class="full"><label><input type="checkbox" name="tracked" style="width:auto"> ★ Track this case (find it fast under Show → Tracked cases)</label></div>`}
   </div><div class="err"></div><div class="row"><button class="btn">${c ? "Save" : "Add case"}</button>${c ? `<button type="button" class="btn ghost" data-a="cancel">Cancel</button>${me.role === "admin" ? `<button type="button" class="btn danger" data-a="del">Delete</button>` : ""}` : ""}</div></form>`;
 }
 function bindCaseForm(form, c) {
@@ -1123,13 +1132,13 @@ function countiesView() {
     $("#picked").textContent = [...sel].sort().join(", ") || "None";
     $$("#list [data-c]").forEach(ch => ch.onclick = () => { const c = ch.dataset.c; sel.has(c) ? sel.delete(c) : sel.add(c); draw(); });
   };
-  $("#app").innerHTML = `<div class="card"><h2>My counties</h2><p class="mute">You only see and add pending cases in these counties. Appeals courts follow automatically.</p>
+  $("#app").innerHTML = `<div class="card"><h2>My counties</h2><p class="mute">Counties for automatic court pulls and court emails: the app pulls your cases from these county portals and uses them to tell which county a court email is from. Your cases can be in any Texas county, picked on each case; this list doesn't limit them. Appeals courts follow automatically.</p>
    <label>Find a county</label><input id="fc" placeholder="Type to filter (254 Texas counties)"><br><br><div class="counties" id="list"></div>
    <p><b>Selected:</b> <span id="picked"></span></p><button class="btn" id="sv">Save counties</button></div>
    <div class="card"><h3>County feeds</h3><p class="mute">Automatic pulls are added county by county after each court portal is tested.</p>
    ${Object.entries(META.connectors).map(([c, v]) => `<div><b>${esc(c)}</b> – ${esc(v.name)} <span class="tag ${v.status === "live" ? "g" : "n"}">${esc(v.status)}</span></div>`).join("")}</div>`;
   $("#fc").oninput = e => { filter = e.target.value.toLowerCase(); draw(); };
-  $("#sv").onclick = async () => { try { const r = await api("/api/me/counties", { method: "PUT", body: { counties: [...sel] } }); me.counties = r.counties; toast("Counties saved"); caseF.county = ""; } catch (e) { fail(e); } };
+  $("#sv").onclick = async () => { try { const r = await api("/api/me/counties", { method: "PUT", body: { counties: [...sel] } }); me.counties = r.counties; toast("Counties saved"); } catch (e) { fail(e); } };
   draw();
 }
 
