@@ -319,8 +319,9 @@ function mount(app, { requireAuth, requireAdmin, wrap, audit }) {
       q("SELECT id, number, issued, due, status, total, paid FROM invoices WHERE case_id=$1 ORDER BY id DESC", [c.id]),
       q("SELECT u.id, u.name, u.role FROM case_team t JOIN users u ON u.id=t.user_id WHERE t.case_id=$1 ORDER BY u.name", [c.id]),
       q(`SELECT id, subject, from_addr, received_at FROM inbound_emails WHERE firm_id=$2 AND dismissed_at IS NULL AND NOT ($3 = ANY(COALESCE(unlinked_case_ids,'{}')))
-          AND ($3 = ANY(matched_case_ids) OR ($1 = ANY(causes) AND (lower(parsed->>'county') = lower($4) OR user_id=$5)))
-          ORDER BY received_at DESC LIMIT 50`, [String(c.cause_no).toUpperCase(), req.user.firm_id, c.id, c.county || "", req.user.id]).catch(() => ({ rows: [] }))
+          AND ($3 = ANY(matched_case_ids) OR ($1 = ANY(causes) AND (lower(parsed->>'county') = lower($4) OR user_id=$5)
+          AND ${require("./courtlink").notWaitingElse(req.user, "inbound_emails", "$3::int", "$6::int")}))   -- not an email still waiting on an outsider's question (courtlink.notWaitingElse)
+          ORDER BY received_at DESC LIMIT 50`, [String(c.cause_no).toUpperCase(), req.user.firm_id, c.id, c.county || "", req.user.id, c.user_id]).catch(() => ({ rows: [] }))
     ]);
     if (c.merged_into) { const mp = [c.merged_into, req.user.firm_id]; const t = (await q(`SELECT c.style, c.cause_no FROM cases c WHERE c.id=$1 AND c.firm_id=$2 AND ${access.caseCond(req.user, "c", mp)}`, mp)).rows[0];
       c.merged_label = t ? t.style || t.cause_no : null; }   // the case it went into (named only if this person can open it)
@@ -805,17 +806,19 @@ function mount(app, { requireAuth, requireAdmin, wrap, audit }) {
     let added = 0, skipped = 0;
     for (const r of rows.slice(1)) {
       const g = i => i >= 0 ? (r[i] || "").trim() : "";
-      const cause = g(ix.cause).toUpperCase().slice(0, 60); if (!cause) { skipped++; continue; }
+      const CL = require("./courtlink");   // cause # spelling + per-number lock (Dec 9 review)
+      const cause = CL.normCause(g(ix.cause)).slice(0, 60); if (!cause || CL.fakeCause(cause)) { skipped++; continue; }
       const area = g(ix.area).toLowerCase();
       const type = /probate|estate|guardian/.test(area) ? "Probate" : /family|divorce|custody/.test(area) ? "Family" : /injury|accident/.test(area) ? "Civil – Personal Injury" : /contract|collection|debt/.test(area) ? "Civil – Contract"
         : /dtpa|consumer/.test(area) ? "Civil – DTPA / Consumer" : /real (estate|property)/.test(area) ? "Civil – Real Property" : /evict|landlord/.test(area) ? "Eviction" : /felony/.test(area) ? "Criminal – Felony" : /misdemeanor|dwi|criminal/.test(area) ? "Criminal – Misdemeanor" : null;
       // a matter whose status is final (Closed, Disposed…): a firm admin imports it as Closed; anyone else imports it active,
       // flagged for the admin's close-out (the database flags it), without the new-case to-dos
       const fin = await isFinal(g(ix.status)), asClosed = fin && req.user.role === "admin";
-      const ins = await q(`INSERT INTO cases(firm_id, user_id, county, cause_no, style, status, court, case_type, notes, source, stage, closed_why) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'import',$10,$11) ON CONFLICT(firm_id,county,cause_no) DO NOTHING RETURNING *`,
+      const one = await CL.insertCase(req.user.firm_id, county, cause, `INSERT INTO cases(firm_id, user_id, county, cause_no, style, status, court, case_type, notes, source, stage, closed_why) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'import',$10,$11) ON CONFLICT(firm_id,county,cause_no) DO NOTHING RETURNING *`,
         [req.user.firm_id, req.user.id, county, cause, g(ix.style) || null, g(ix.status) || null, g(ix.court) || null, type, g(ix.area) ? `Practice area: ${g(ix.area)}` : null,
-          asClosed ? "Closed" : null, asClosed ? `Imported as closed by ${req.user.name}` : null]);
-      if (!ins.rows[0]) { skipped++; continue; }
+          asClosed ? "Closed" : null, asClosed ? `Imported as closed by ${req.user.name}` : null], req.user);   // the importer's waiting court emails come with it
+      if (!one.row) { skipped++; continue; }
+      const ins = { rows: [one.row] };
       added++; if (!fin) await onCaseCreated(ins.rows[0], req.user.id);
       const client = g(ix.client);
       if (client) {

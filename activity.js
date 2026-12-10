@@ -6,7 +6,7 @@ const access = require("./access");
 const rt = require("./richtext");
 
 const LAWYER = u => u.role !== "paralegal";
-const FIELD = { stage: "Stage", status: "Court status", court: "Court", case_type: "Case type", style: "Case name", cause_no: "Cause #", attorney: "Lead attorney", next_setting: "Next setting" };
+const FIELD = { stage: "Stage", status: "Court status", court: "Court", case_type: "Case type", style: "Case name", cause_no: "Cause #", attorney: "Lead attorney", next_setting: "Next setting", county: "County", filed_date: "Filed date" };
 const KIND = { call: "Call", meeting: "Meeting", voicemail: "Voicemail", email: "Email", text: "Text", court: "Court / clerk", note: "Note to file" };
 const clip = (s, n) => { s = String(s || "").replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n - 1) + "…" : s; };
 const d10 = d => d ? (d instanceof Date ? d.toISOString() : String(d)).slice(0, 10) : "";
@@ -30,8 +30,10 @@ async function build(user, caseId) {
       WHERE v.case_id=$1 AND v.firm_id=$2 ${user.role === "admin" ? "" : "AND v.deleted_at IS NULL"} ORDER BY v.at DESC LIMIT 1000`, [id, F])),
     safe(q("SELECT id FROM case_convos WHERE case_id=$1 AND firm_id=$2 AND deleted_at IS NOT NULL", [id, F])),   // entries deleted now: their words and history stay with admins
     safe(q(`SELECT id, subject, from_addr, received_at FROM inbound_emails WHERE firm_id=$2 AND dismissed_at IS NULL AND NOT ($3 = ANY(COALESCE(unlinked_case_ids,'{}')))
-        AND ($3 = ANY(matched_case_ids) OR ($1 = ANY(causes) AND (lower(parsed->>'county') = lower($4) OR user_id=$5))) ORDER BY received_at DESC LIMIT 500`,
-      [String(c.cause_no).toUpperCase(), F, id, c.county || "", user.id])),
+        AND ($3 = ANY(matched_case_ids) OR ($1 = ANY(causes) AND (lower(parsed->>'county') = lower($4) OR user_id=$5)
+          AND ${require("./courtlink").notWaitingElse(user, "inbound_emails", "$3::int", "$6::int")}))   -- not an email still waiting on an outsider's question (courtlink.notWaitingElse)
+        ORDER BY received_at DESC LIMIT 500`,
+      [String(c.cause_no).toUpperCase(), F, id, c.county || "", user.id, c.user_id])),
     safe(q("SELECT id, name, shared, uploaded_by, created_at FROM documents WHERE case_id=$1 AND firm_id=$2 ORDER BY id DESC LIMIT 500", [id, F])),
     safe(q("SELECT id, title, due_date, done, done_at, done_by, assignee, created_by, created_at FROM tasks WHERE case_id=$1 AND firm_id=$2 ORDER BY id DESC LIMIT 500", [id, F])),
     safe(q("SELECT id, kind, title, on_date, at_time, created_by, created_at FROM events WHERE case_id=$1 AND firm_id=$2 ORDER BY id DESC LIMIT 500", [id, F])),
@@ -73,7 +75,9 @@ async function build(user, caseId) {
   }
   for (const ch of changes.rows) {
     // a merged case's freed cause # is stored as MERGED-<id>-<cause>: shown as "(merged) <cause>" (courtlink.js)
-    const v = x => ch.field === "attorney" ? (x ? by(+x) : "") : ch.field === "cause_no" && /^MERGED-\d+-/.test(String(x || "")) ? "(merged) " + String(x).replace(/^MERGED-\d+-/, "") : x;
+    // a PRE- number (added before filing) reads "Not filed yet"; a county reads "Harris County"; a date reads 12/09/2026
+    const v = x => ch.field === "attorney" ? (x ? by(+x) : "") : ch.field === "cause_no" && /^MERGED-\d+-/.test(String(x || "")) ? "(merged) " + String(x).replace(/^MERGED-\d+-/, "")
+      : ch.field === "cause_no" && /^PRE-/i.test(String(x || "")) ? "Not filed yet" : ch.field === "county" && x ? x + " County" : ch.field === "filed_date" && x ? mdy(x) : x;
     add("changes", ch.at, `${FIELD[ch.field] || ch.field}: ${clip(v(ch.new_value), 140) || "cleared"}`, ch.old_value ? "Was " + clip(v(ch.old_value), 140) : "", ch.user_id ? by(ch.user_id) : SRC, null);
   }
   for (const a of audits.rows) {
@@ -98,7 +102,7 @@ async function build(user, caseId) {
     else if (a.action === "task_deleted") add("tasks", a.at, "Task deleted: " + clip(d.title, 160), "", by(a.user_id), null);
     else if (a.action === "link_made") add("changes", a.at, d.kind === "client" ? `Client page link made${d.name ? " for " + clip(d.name, 120) : ""}${d.replaced ? " (the old one was turned off)" : ""}` : `Co-counsel link made for ${clip(d.name || "—", 120)}`, d.kind === "client" ? "" : d.role ? clip(d.role, 60) : "", by(a.user_id), { sec: "people" });
     else if (a.action === "link_revoked" && !d.replaced_by) add("changes", a.at, d.kind === "client" ? `Client page link turned off${d.name ? " for " + clip(d.name, 120) : ""}` : `Co-counsel link turned off: ${clip(d.name || "—", 120)}`, d.why ? "Why: " + clip(d.why, 120) : "", by(a.user_id), { sec: "people" });
-    else if (a.action === "court_email_linked") add("court", a.at, d.created ? "New case made from a court email" : "Court email linked to this case", [clip(d.subject || "", 160), d.set_cause ? "Cause # set to " + d.cause_no : "", d.county_to ? `Moved from ${d.county_from} County to ${d.county_to} County` : "", d.moved ? "Moved from another case" : ""].filter(Boolean).join(" · "), by(a.user_id), d.email ? { email: +d.email } : null);
+    else if (a.action === "court_email_linked") add("court", a.at, d.created ? "New case made from a court email" : d.typed ? `${d.emails > 1 ? d.emails + " court emails" : "Court email"} linked when the cause # was typed in` : "Court email linked to this case", [clip(d.subject || "", 160), d.set_cause ? "Cause # set to " + d.cause_no : "", d.county_to ? `Moved from ${d.county_from} County to ${d.county_to} County` : "", d.moved ? "Moved from another case" : ""].filter(Boolean).join(" · "), by(a.user_id), d.email ? { email: +d.email } : null);
     else if (a.action === "court_email_unlinked") add("court", a.at, "Court email moved to another case", [clip(d.subject || "", 160), d.to_label ? "Now on " + clip(d.to_label, 120) : ""].filter(Boolean).join(" · "), by(a.user_id), d.to ? { case: +d.to } : null);
     else if (a.action === "case_merged") add("changes", a.at, d.dir === "out" ? `Merged into ${clip(d.label || "another case", 160)}` : `Case merged in: ${clip(d.label || "another case", 160)}`,
       d.dir === "out" ? "Everything on this case moved there; this case was closed and kept as a record." : clip(d.summary || "", 300), by(a.user_id), d.other ? { case: +d.other } : null);

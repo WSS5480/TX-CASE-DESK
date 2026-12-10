@@ -599,6 +599,9 @@ BEGIN
   IF NEW.style IS DISTINCT FROM OLD.style THEN INSERT INTO case_changes(case_id, field, old_value, new_value, user_id) VALUES (NEW.id, 'style', OLD.style, NEW.style, uid); END IF;
   IF NEW.cause_no IS DISTINCT FROM OLD.cause_no THEN INSERT INTO case_changes(case_id, field, old_value, new_value, user_id) VALUES (NEW.id, 'cause_no', OLD.cause_no, NEW.cause_no, uid); END IF;
   IF NEW.user_id IS DISTINCT FROM OLD.user_id THEN INSERT INTO case_changes(case_id, field, old_value, new_value, user_id) VALUES (NEW.id, 'attorney', OLD.user_id::text, NEW.user_id::text, uid); END IF;
+  -- county and filed date (Dec 9, 2026: attorneys edit the case details, incl. moving a case to another county)
+  IF NEW.county IS DISTINCT FROM OLD.county THEN INSERT INTO case_changes(case_id, field, old_value, new_value, user_id) VALUES (NEW.id, 'county', OLD.county, NEW.county, uid); END IF;
+  IF NEW.filed_date IS DISTINCT FROM OLD.filed_date THEN INSERT INTO case_changes(case_id, field, old_value, new_value, user_id) VALUES (NEW.id, 'filed_date', OLD.filed_date::text, NEW.filed_date::text, uid); END IF;
   RETURN NULL;
 END $$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS tcd_case_log ON cases;
@@ -642,6 +645,9 @@ DO $$ BEGIN
   END IF;
 END $$;
 CREATE UNIQUE INDEX IF NOT EXISTS court_link_pending1 ON court_link_suggestions(firm_id, upper(cause_no), COALESCE(user_id, 0)) WHERE status = 'pending';
+-- how a "taken" card came about (Dec 9 review): NULL = the decider tried to link; 'typed' = another attorney typed the cause #
+-- on their own case while this question was still waiting (the question stays open for its decider)
+ALTER TABLE court_link_suggestions ADD COLUMN IF NOT EXISTS via TEXT;
 -- the case a merged case finally went into (follows a chain of merges, at most 10 steps); NULL when it wasn't merged
 CREATE OR REPLACE FUNCTION tcd_merged_target(cid INT) RETURNS INT AS $$
 DECLARE cur INT := cid; nxt INT; i INT := 0;

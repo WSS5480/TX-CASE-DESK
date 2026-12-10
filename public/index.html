@@ -213,6 +213,10 @@ details>summary{cursor:pointer;font-weight:600;min-height:28px;display:list-item
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
 .cmeta{margin:0 0 16px;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(140px,100%),1fr));gap:10px 24px;padding:14px 18px;background:#fff;border:1px solid var(--line);border-radius:12px}
 .cmeta dt{font-size:12px;color:var(--mute)}.cmeta dd{margin:0;font-weight:600}
+.cmeta dd{overflow-wrap:anywhere}
+.cmeta .cmed{grid-column:1/-1;display:flex;justify-content:flex-end;margin-top:-2px}   /* Edit details (Dec 9, 2026) */
+.cmeta .cmed .btn{min-height:44px;gap:6px}
+@media (max-width:600px){ .cmeta .cmed{justify-content:stretch}.cmeta .cmed .btn{flex:1} }
 .secnav{display:flex;flex-wrap:wrap;gap:2px;border-bottom:1px solid var(--line);margin-bottom:18px}
 .secnav button{min-height:42px;padding:0 12px;border:0;background:none;color:#4f5668;font-weight:500;cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px;font-size:14px}
 .secnav button[aria-current=page]{color:var(--ink);font-weight:600;border-bottom-color:var(--acc)}
@@ -755,6 +759,7 @@ body.ason .wrap{padding-right:400px}
 .linkb{margin:8px 0 0;padding:10px 12px;border-radius:8px;background:var(--navy-t,#e8eefc);color:var(--ink);font-size:14px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between}
 .linkb>span{min-width:0;flex:1 1 220px;overflow-wrap:anywhere}
 .linkb .btn{min-height:44px}
+.linkb .lnkbtns{display:flex;flex-wrap:wrap;gap:8px}
 .lblist{margin:8px 0 0;display:flex;flex-direction:column;gap:8px}
 .lbit{padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card,#fff);min-width:0;overflow-wrap:anywhere}
 .lbit .clbtns{margin-top:6px}

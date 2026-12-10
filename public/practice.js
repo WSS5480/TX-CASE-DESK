@@ -206,7 +206,9 @@
         <button type="button" class="btn ghost" id="tdCust">Customize</button></div></div>
       ${d.court_queue ? `<div class="banner"><span>${ic("inbox", 18)}<b>${d.court_queue} court notice${d.court_queue === 1 ? "" : "s"} need${d.court_queue === 1 ? "s" : ""} assigning</b><span class="mute">from the shared court inbox</span></span><button type="button" class="btn sm" data-court>Assign</button></div>` : ""}
       ${tk.length ? `<section class="box" id="tdTaken" aria-labelledby="tdTakenH"><div class="bh"><h2 id="tdTakenH">Court emails for a firm admin <span class="mute" style="font-weight:400">${tk.length}</span></h2></div>
-        ${tk.map(t => `<div class="clrow" data-tk="${t.id}"><p><b>${esc(t.who || "An attorney")}</b> says the court email for <b>${esc(t.cause_no)}</b> is about <b>${esc(t.a_style || "their case")}</b>${t.a_att ? ` (${esc(t.a_att)})` : ""}, but <b>${esc(t.b_style || "another case")}</b>${t.b_att ? ` (${esc(t.b_att)})` : ""} already has that cause #.</p>
+        ${tk.map(t => `<div class="clrow" data-tk="${t.id}">${t.via === "typed"
+          ? `<p><b>${esc(t.who || "An attorney")}</b> typed cause # <b>${esc(t.cause_no)}</b> on <b>${esc(t.b_style || "their case")}</b>${t.b_att ? ` (${esc(t.b_att)})` : ""}, but a court email for that number is waiting${t.a_att ? ` for ${esc(t.a_att)}` : ""} and looks like <b>${esc(t.a_style || "another case")}</b>.</p>`
+          : `<p><b>${esc(t.who || "An attorney")}</b> says the court email for <b>${esc(t.cause_no)}</b> is about <b>${esc(t.a_style || "their case")}</b>${t.a_att ? ` (${esc(t.a_att)})` : ""}, but <b>${esc(t.b_style || "another case")}</b>${t.b_att ? ` (${esc(t.b_att)})` : ""} already has that cause #.</p>`}
           <div class="mute">If they're the same matter, open the first case and merge it into the other.${t.a_county && t.b_county && t.a_county !== t.b_county ? ` They're in different counties (${esc(t.a_county)}, ${esc(t.b_county)}).` : ""}</div>
           <div class="clbtns"><button type="button" class="btn sm" data-case="${t.a_id}">Open ${esc(short(t.a_style || "the case", 28))}</button><button type="button" class="btn sm ghost" data-case="${t.b_id}">Open ${esc(short(t.b_style || "the other case", 28))}</button><button type="button" class="btn sm ghost" data-tk-done>Done</button></div></div>`).join("")}</section>` : ""}
       ${sug.length ? `<section class="box" id="tdLink" aria-labelledby="tdLinkH"><div class="bh"><h2 id="tdLinkH">Court email${sug.length === 1 ? "" : "s"} to match to a case <span class="mute" style="font-weight:400">${sug.length}</span></h2></div>${sug.map((x, i) => i < 3 || tdAllCl ? clRow(x) : "").join("")}
@@ -729,6 +731,10 @@
     $$(".clist [data-cl]").forEach(b => b.onclick = () => { hubList.mine = b.dataset.cl === "mine"; $(".clist").outerHTML = clist(cs, id); wireClist(cs, id); });
     $$(".clist [data-cid]").forEach(b => b.onclick = () => caseHub(+b.dataset.cid));
   }
+  // "190th District Court, Harris County"; the county isn't repeated when the court's name already says it ("Harris County Court at Law 2")
+  const courtLine = c => { const ct = String(c.court || "").trim(), co = c.county || "";
+    const has = co && new RegExp(`(^|[^a-z])${co.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^a-z]|$)`, "i").test(ct);
+    return [ct, co && !has ? co + " County" : ""].filter(Boolean).join(", "); };
   async function caseHub(id) {
     const __v = ++viewSeq;   // a slower, older screen load must not draw over this one
     subView = true; if (window.leaveMail) leaveMail(); else document.body.classList.remove("mailmode"); window.scrollTo(0, 0); $("#app").innerHTML = `<div class="card mute">Loading case…</div>`;
@@ -743,6 +749,9 @@
     if (isLawyer()) SECS.push(["law", "Case law"], ["billing", "Time & billing"]);
     // a merged case is read-only (Dec 9 review): only its Activity log, under the "merged into … Open that case" banner
     const mergedCase = !!c.merged_into;
+    // "Edit details" (owner decision Dec 9, 2026: "Need to edit by the atty"): attorneys, partners, managers and firm admins;
+    // not paralegals, never a merged case, a Closed case only for a firm admin, nothing in developer view (read-only)
+    const canEdit = isLawyer() && !mergedCase && (c.stage !== "Closed" || isAdmin()) && !me.dev_view;
     if (mergedCase) { SECS.splice(0, SECS.length, ["activity", "Activity log"]); if (hub.sec !== "activity") hub.sec = "activity"; }
     const st = c.status || "Open", stCls = /closed|dismiss|dispos/i.test(st) ? "k" : /new/i.test(st) ? "n" : "g";
     const up = r.events.filter(e => e.date >= t && !e.done), nextH = up.find(e => e.kind === "hearing");
@@ -760,12 +769,13 @@
           <div class="chips">${c.merged_into ? `<span class="tag k">Merged</span>` : `<span class="tag ${stCls}">${esc(st)}</span>`}${c.case_type ? `<span class="tag k">${esc(c.case_type)}</span>` : ""}${c.watch_dates ? `<span class="tag n">Watching court dates</span>` : ""}${c.stage === "Closed" ? `<span class="tag k">Closed${c.closed_at ? " " + esc(new Date(c.closed_at).toLocaleDateString()) : ""}${c.closed_why ? " · " + esc(c.closed_why) : ""}</span>` : ""}</div></div>
         <div class="row acts"${c.merged_into ? " hidden" : ""}>${isLawyer() ? `<button type="button" class="btn ghost" data-act="time">${ic("clock")}Log time</button>` : ""}<button type="button" class="btn ghost" data-act="draft">${ic("file")}Draft document</button><button type="button" class="btn" data-act="date">${ic("plus", 18, 2)}Add date</button></div></div>
       <div class="qa"${c.merged_into ? " hidden" : ""}>${qaBtns.map(([k, v, i]) => `<button type="button" data-act="${k}">${ic(i, 22)}${v}</button>`).join("")}</div>
-      <dl class="cmeta"><div><dt><label for="hbStage" style="margin:0;font:inherit;color:inherit">Stage</label></dt><dd><select id="hbStage" class="stsel"${c.merged_into || (c.stage === "Closed" && !isAdmin()) ? ' disabled aria-describedby="hbStageN"' : ""}><option value="">Not set</option>${(META.stages || []).map(x => x === "Closed" && c.stage !== "Closed" && !isAdmin() ? `<option value="Closed" disabled>Closed (firm admin only)</option>` : `<option ${c.stage === x ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>${c.merged_into ? `<div class="mute" id="hbStageN" style="font-size:12.5px;margin-top:2px">Merged cases can't be reopened.</div>` : c.stage === "Closed" && !isAdmin() ? `<div class="mute" id="hbStageN" style="font-size:12.5px;margin-top:2px">Only a firm admin can reopen it.</div>` : ""}</dd></div><div><dt>Cause No.</dt><dd>${/^PRE-/.test(c.cause_no) ? "Not filed yet" : c.merged_into ? "(merged) " + esc(c.cause_no.replace(/^MERGED-\d+-/, "")) : esc(c.cause_no)}</dd></div><div><dt>Court</dt><dd>${esc([c.court, c.county ? c.county + " County" : ""].filter(Boolean).join(", "))}</dd></div><div><dt>Attorney</dt><dd>${esc(c.attorney || "—")}</dd></div><div><dt>Appeals to</dt><dd>${esc(META.appeals[c.county] || "—")}</dd></div></dl>
+      <dl class="cmeta"><div><dt><label for="hbStage" style="margin:0;font:inherit;color:inherit">Stage</label></dt><dd><select id="hbStage" class="stsel"${c.merged_into || (c.stage === "Closed" && !isAdmin()) ? ' disabled aria-describedby="hbStageN"' : ""}><option value="">Not set</option>${(META.stages || []).map(x => x === "Closed" && c.stage !== "Closed" && !isAdmin() ? `<option value="Closed" disabled>Closed (firm admin only)</option>` : `<option ${c.stage === x ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>${c.merged_into ? `<div class="mute" id="hbStageN" style="font-size:12.5px;margin-top:2px">Merged cases can't be reopened.</div>` : c.stage === "Closed" && !isAdmin() ? `<div class="mute" id="hbStageN" style="font-size:12.5px;margin-top:2px">Only a firm admin can reopen it.</div>` : ""}</dd></div><div><dt>Court cause #</dt><dd>${/^PRE-/.test(c.cause_no) ? "Not filed yet" : c.merged_into ? "(merged) " + esc(c.cause_no.replace(/^MERGED-\d+-/, "")) : esc(c.cause_no)}</dd></div><div><dt>Court</dt><dd>${esc(courtLine(c)) || "—"}</dd></div>${c.filed_date ? `<div><dt>Filed</dt><dd>${esc(new Date(d10(c.filed_date) + "T12:00:00").toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }))}</dd></div>` : ""}<div><dt>Attorney</dt><dd>${esc(c.attorney || "—")}</dd></div><div><dt>Appeals to</dt><dd>${esc(META.appeals[c.county] || "—")}</dd></div>
+        ${canEdit ? `<div class="cmed"><button type="button" class="btn sm ghost" id="hbEdit">${ic("edit", 16, 2)}Edit details</button></div>` : ""}</dl>
       ${c.close_ready_at && c.stage !== "Closed" ? `<div class="readyb" id="readyB" role="status"><span><b>${/^Imported as Closed/.test(c.close_ready_why || "") ? "Imported as closed" : "Court shows final"} — ${isAdmin() ? "ready for admin close-out." : "ask your firm admin to close it out."}</b>${c.close_ready_why ? ` <span style="color:var(--ink2)">${esc(c.close_ready_why)}</span>` : ""}</span>${isAdmin() ? `<span class="row" style="gap:8px"><button type="button" class="btn sm" id="readyGo">Close out</button><button type="button" class="btn sm ghost" id="readyNo" aria-expanded="false" aria-controls="rdForm">Dismiss</button></span>` : ""}</div>
         ${isAdmin() ? `<div class="cobox" id="rdForm" hidden><label for="rdWhy">Why the case stays open (required, at least 10 characters)</label><textarea id="rdWhy" maxlength="500" rows="2" placeholder="e.g. Appeal pending in the 13th Court of Appeals"></textarea><div class="err" id="rdErr"></div>
           <div class="cobtns"><button type="button" class="btn" id="rdGo" disabled>Dismiss the flag</button><button type="button" class="btn ghost" id="rdCancel">Cancel</button></div></div>` : ""}` : ""}
       ${c.merged_into ? `<div class="linkb" role="status"><span><b>This case was merged into ${esc(c.merged_label || "another case")}.</b> Everything on it moved there; work in that case. This one is kept as a record.</span><button type="button" class="btn sm" data-case="${c.merged_into}">Open that case</button></div>`
-        : /^PRE-/i.test(c.cause_no || "") && c.stage !== "Closed" ? `<div class="linkb" id="lnkB"><span><b>No court cause # yet</b> — when the court's first email comes in, link it here and the case gets the cause #, the email and its court dates.</span><button type="button" class="btn sm" id="lnkGo" aria-expanded="false" aria-controls="lnkList">Link a court email</button></div><div class="lblist" id="lnkList" hidden></div>` : ""}
+        : /^PRE-/i.test(c.cause_no || "") && c.stage !== "Closed" ? `<div class="linkb" id="lnkB"><span><b>No court cause # yet</b> — when the court's first email comes in, link it here and the case gets the cause #, the email and its court dates${canEdit ? ". Or type the cause # in" : ""}.</span><span class="lnkbtns"><button type="button" class="btn sm" id="lnkGo" aria-expanded="false" aria-controls="lnkList">Link a court email</button>${canEdit ? `<button type="button" class="btn sm ghost" id="lnkType">or type it in</button>` : ""}</span></div><div class="lblist" id="lnkList" hidden></div>` : ""}
       <div id="coBox"></div>
       <nav class="secnav" aria-label="Case sections">${SECS.map(([k, v, n]) => `<button type="button" data-sec-go="${k}"${hub.sec === k ? ' aria-current="page"' : ""}>${v}${n != null ? `<span>${n}</span>` : ""}</button>`).join("")}</nav>
       <div class="secsel"><label for="secSel">Section</label><select id="secSel">${SECS.map(([k, v, n]) => `<option value="${k}"${hub.sec === k ? " selected" : ""}>${v}${n != null ? ` (${n})` : ""}</option>`).join("")}</select></div>
@@ -937,6 +947,60 @@
       $("#lnkQ").oninput = () => { clearTimeout(tmr); tmr = setTimeout(load, 250); };
       load();
     };
+    // Edit details (owner decision Dec 9, 2026: "Need to edit by the atty"): case name, court cause #, county (My counties first,
+    // then all 254), court, case type, filed date. Changing a real cause # or the county asks once more first; both are recorded in
+    // the Activity log. Typing the cause # on a case not filed yet brings the court emails waiting for it (server: courtlink).
+    const editOpen = focus => {
+      const pre = /^PRE-/i.test(c.cause_no || ""), curCause = pre ? "" : c.cause_no || "";
+      openSheet("Edit case details", `<form id="edF" novalidate><div class="grid">
+          <div class="full"><label for="edStyle">Case name</label><input id="edStyle" name="style" maxlength="500" autocomplete="off" value="${esc(c.style || "")}" placeholder="e.g. Smith v. Jones"></div>
+          <div class="full"><label for="edCause">Court cause #</label><input id="edCause" name="cause_no" maxlength="100" autocomplete="off" autocapitalize="characters" spellcheck="false" value="${esc(curCause)}" placeholder="${pre ? "Not filed yet" : ""}" aria-describedby="edCauseN" data-nomic>
+            <div class="mute" id="edCauseN" style="font-size:12.5px;margin-top:2px">${pre ? "Not filed yet. Type it once the court gives it: court emails waiting for it come to this case." : "The number the court gave the case."}</div></div>
+          <div class="full"><label for="edCounty">County</label><select id="edCounty" name="county">${countyOptions(c.county)}</select></div>
+          <div class="full"><label for="edCourt">Court</label><input id="edCourt" name="court" maxlength="200" autocomplete="off" value="${esc(c.court || "")}" placeholder="e.g. 190th District Court"></div>
+          <div class="full"><label for="edType">Case type</label><select id="edType" name="case_type"><option value="">Not set</option>${TYPES.map(x => `<option${c.case_type === x ? " selected" : ""}>${esc(x)}</option>`).join("")}${c.case_type && !TYPES.includes(c.case_type) ? `<option selected>${esc(c.case_type)}</option>` : ""}</select></div>
+          <div><label for="edFiled">Filed date</label><input id="edFiled" name="filed_date" type="date" value="${c.filed_date ? esc(d10(c.filed_date)) : ""}"></div>
+        </div><div id="edWarn"></div><div class="err" id="edErr" role="alert"></div>
+        <div class="mgbtns"><button class="btn" id="edSave">Save</button><button type="button" class="btn ghost" id="edX">Cancel</button></div></form>`, sh => {
+        const f = sh.querySelector("#edF"), save = sh.querySelector("#edSave"), warn = sh.querySelector("#edWarn"), er = sh.querySelector("#edErr");
+        let asked = false;
+        sh.querySelector("#edX").onclick = closeSheet;
+        f.addEventListener("input", () => { if (asked) { asked = false; warn.innerHTML = ""; save.textContent = "Save"; } er.textContent = ""; });
+        f.onsubmit = async e => { e.preventDefault(); er.textContent = "";
+          const val = k => f.elements[k].value.replace(/\s+/g, " ").trim(), b = {};
+          if (val("style") !== (c.style || "")) b.style = val("style");
+          if (val("court") !== (c.court || "")) b.court = val("court");
+          if (val("case_type") !== (c.case_type || "")) b.case_type = val("case_type");
+          if (f.elements.filed_date.value !== (c.filed_date ? d10(c.filed_date) : "")) b.filed_date = f.elements.filed_date.value;
+          const nc = val("cause_no").replace(/[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/g, "-").toUpperCase(), nco = f.elements.county.value;   // the server's spelling (upper case, plain dashes)
+          if (nc.toUpperCase() !== curCause.toUpperCase()) {
+            if (!nc && !pre) { er.textContent = "A filed case keeps its court cause #. To fix a typo, type the correct number."; f.elements.cause_no.focus(); return; }
+            if (nc) b.cause_no = nc; }
+          if (nco && nco !== c.county) b.county = nco;
+          if (!Object.keys(b).length) { closeSheet(); return toast("No changes"); }
+          // a real cause # or the county changing: say what changes, once, before saving
+          const lines = [];
+          if (b.cause_no && !pre) lines.push(`Change the court cause # from <b>${esc(curCause)}</b> to <b>${esc(b.cause_no)}</b>?`);
+          if (b.county) lines.push(`Move this case from <b>${esc(c.county)} County</b> to <b>${esc(b.county)} County</b>?`);
+          if (lines.length && !asked) { asked = true;
+            warn.innerHTML = `<div class="cowarn" role="alert" style="margin-top:4px">${lines.map(x => `<p style="margin:0 0 4px">${x}</p>`).join("")}<p style="margin:0">It's recorded in the Activity log.</p></div>`;
+            save.textContent = "Yes, save"; save.focus({ preventScroll: true }); save.scrollIntoView({ block: "nearest" }); return; }
+          save.disabled = true;
+          try {
+            const r = await api(`/api/cases/${c.id}`, { method: "PATCH", body: b });
+            closeSheet(); caseCache = null; dispatchEvent(new Event("tcd:cases"));
+            const L = r.linked, pl = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+            const att = L && L.emails ? `${pl(L.emails, "court email")} attached${L.hearings ? `, ${pl(L.hearings, "court date")} on the calendar` : ""}.` : "";
+            const adm = L && L.sent_admin ? " A court email for it is waiting for another attorney — sent to your firm admin." : "";
+            toast(L && b.cause_no ? `Saved — cause # ${r.case.cause_no}. ${att || (adm ? "" : "No court emails were waiting for it.")}${adm}` : att || adm ? `Saved. ${att}${adm}` : "Saved");
+            caseHub(c.id);
+          } catch (x) { er.textContent = x.message; save.disabled = false; }
+        };
+        if (focus === "cause") { const el = sh.querySelector("#edCause"); el.focus(); el.scrollIntoView({ block: "center" }); }
+      });
+    };
+    if ($("#hbEdit")) $("#hbEdit").onclick = () => editOpen();
+    if ($("#lnkType")) $("#lnkType").onclick = () => editOpen("cause");
     // Merge duplicate: pick the case to keep, see what moves, then merge (admin or this case's lead attorney)
     if ($("#mgGo")) $("#mgGo").onclick = () => pickCase({ title: "Merge into which case?", not: c.id,
       note: `Everything on <b>${esc(c.style || "this case")}</b> moves to the case you pick. This case is then closed and kept as a record.`,

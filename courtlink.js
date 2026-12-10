@@ -22,6 +22,40 @@ const FOLD = col => `regexp_replace(translate(lower(COALESCE(${col},'')), '${ACC
 const fold = v => String(v || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[-_\s]+/g, " ").trim();
 const shownCause = v => String(v || "").replace(/^MERGED-\d+-/, "");   // a merged case's cause # as the court gave it
 const label = c => c ? `${c.style || "Untitled case"}${c.cause_no && !isPre(c.cause_no) ? " (" + shownCause(c.cause_no) + ")" : ""}` : "";
+// ---------- cause #s typed by people (Dec 9 review) ----------
+// One spelling for a typed cause #: trimmed, spaces squeezed, typographic dashes (– — − …) made "-", upper case. Court emails
+// already store theirs upper case, so "c-1234-26-e" and "C-1234-26-E" are the same case.
+const normCause = v => String(v ?? "").replace(/[‐-―−﹘﹣－]/g, "-").replace(/\s+/g, " ").trim().toUpperCase().slice(0, 100);
+// a number that looks like the app's own not-filed (PRE-…) or merged (MERGED-…) marker, however it's dashed or spaced
+const fakeCause = v => /^(PRE|MERGED)(-|\d|$)/.test(normCause(v).replace(/[\s_.]+/g, "-"));
+// No unique index on upper(cause_no) (existing data may hold two spellings of one number, and the index build would then fail
+// at start-up): instead every person-made write of a cause # takes this per-number lock inside its transaction, then checks.
+// One lock order everywhere (Dec 9 final review): this per-number lock FIRST, then case rows, then questions (SKIP LOCKED). The
+// key is the firm + number (not the county), so Link, a typed number and Add case on the same number always queue in one line.
+const causeLock = (db, firmId, _county, cause) => db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`tcd-cause|${firmId}|${up(cause)}`]);
+async function causeTaken(db, firmId, county, cause, notId = 0) {
+  return (await db.query("SELECT id, style, cause_no, user_id FROM cases WHERE firm_id=$1 AND id<>$2 AND lower(county)=lower($3) AND upper(cause_no)=upper($4) LIMIT 1", [firmId, notId || 0, county, cause])).rows[0] || null;
+}
+// insert a case (cols / vals) under the lock; returns the row, or { taken } when the number is already on a case in that county
+// user (the person adding it): their own court emails / Today questions waiting on this number come to the new case in the same
+// transaction (attachForCause), and the court-email updates follow after COMMIT; linked = { emails, questions, sent_admin }
+async function insertCase(firmId, county, cause, sqlText, vals, user = null) {
+  const db = await pool.connect(); let rb, out, fresh = [];
+  try { await db.query("BEGIN"); if (user) await db.query("SELECT set_config('tcd.uid', $1, true)", [String(user.id)]);
+    await causeLock(db, firmId, county, cause);
+    const t = await causeTaken(db, firmId, county, cause);
+    if (t) { await db.query("ROLLBACK"); return { taken: t }; }
+    const r = (await db.query(sqlText, vals)).rows[0] || null;
+    if (!r) { await db.query("ROLLBACK"); return { taken: true }; }
+    out = { row: r };
+    if (user && !isPre(r.cause_no)) { const a = await attachForCause(db, user, r, r.cause_no, r.county); fresh = a.fresh;
+      if (a.attached.length || a.questions || a.sent_admin) out.linked = { emails: a.attached.length, questions: a.questions, sent_admin: a.sent_admin, subject: String((a.attached[0] || {}).subject || "").slice(0, 200) }; }
+    await db.query("COMMIT"); }
+  catch (e) { await db.query("ROLLBACK").catch(x => { rb = x; }); throw e; }
+  finally { db.release(rb); }
+  if (fresh.length) await applyAfter(out.row, fresh).catch(e => console.warn("[courtlink] apply after add:", e.message));
+  return out;
+}
 const err = (status, error, extra = {}) => Object.assign(new Error(error), { status, reply: { error, ...extra } });
 
 // ---------- matching: simple normalized name overlap ----------
@@ -92,13 +126,23 @@ function sugCond(user, p, alias = "s") {
   p.push(user.id); const me = "$" + p.length;
   return `(${alias}.user_id=${me}${courtHandler(user) ? ` OR ${alias}.user_id IS NULL` : ""})`;
 }
+// SQL: an email shows on a case by its cause # unless it is still waiting on a question that belongs to someone outside that
+// case (neither its lead attorney nor on its team), so a cause # typed on one attorney's case never pulls in another's
+// undecided email; the case's own people (and a firm admin) still see their own (Dec 9 final review). e = the emails' alias,
+// cid / lead = SQL for the case's id and lead attorney.
+function notWaitingElse(user, e, cid, lead) {
+  if (user.role === "admin") return `(${cid} IS NULL OR ${lead} IS NULL OR TRUE)`;   // all; still names the parameters, so Postgres can type them
+  return `NOT EXISTS (SELECT 1 FROM court_link_suggestions ps WHERE ps.email_id=${e}.id AND ps.status='pending' AND ps.user_id IS DISTINCT FROM ${lead}
+    AND NOT EXISTS (SELECT 1 FROM case_team tt WHERE tt.case_id=${cid} AND tt.user_id=ps.user_id))`;
+}
 // court emails this person may read (same rule as GET /api/email-alerts/:id), plus emails behind a suggestion they decide
 function emailCond(user, p, alias = "e") {
   p.push(user.id); const me = "$" + p.length; p.push(courtHandler(user)); const h = "$" + p.length;
   const sc = sugCond(user, p, "s");
   return `(${alias}.user_id=${me} OR (${h} AND ${alias}.shared AND ${alias}.user_id IS NULL)
     OR (${alias}.dismissed_at IS NULL AND EXISTS (SELECT 1 FROM cases c WHERE c.firm_id=${alias}.firm_id AND NOT (c.id = ANY(COALESCE(${alias}.unlinked_case_ids,'{}')))
-      AND (c.id = ANY(${alias}.matched_case_ids) OR (upper(c.cause_no) = ANY(${alias}.causes) AND lower(${alias}.parsed->>'county') = lower(c.county))) AND ${access.caseCond(user, "c", p)}))
+      AND (c.id = ANY(${alias}.matched_case_ids) OR (upper(c.cause_no) = ANY(${alias}.causes) AND lower(${alias}.parsed->>'county') = lower(c.county)
+        AND ${notWaitingElse(user, alias, "c.id", "c.user_id")})) AND ${access.caseCond(user, "c", p)}))
     OR EXISTS (SELECT 1 FROM court_link_suggestions s WHERE s.email_id=${alias}.id AND s.firm_id=${alias}.firm_id AND s.status='pending' AND ${sc}))`;
 }
 async function emailSeen(user, id) {
@@ -159,6 +203,12 @@ async function link(req, { emailId, caseId, sugId = null, strict = true, move = 
   const db = await pool.connect(); let res, attached = [], fresh = [], c;
   try {
     await db.query("BEGIN"); await db.query("SELECT set_config('tcd.uid', $1, true)", [String(user.id)]);
+    // one lock order everywhere (Dec 9 final review): the per-number lock FIRST (read the number without locking anything),
+    // then the question, then the case
+    { const pre = sugId ? (await db.query("SELECT cause_no FROM court_link_suggestions WHERE id=$1 AND firm_id=$2", [+sugId || 0, F])).rows[0]
+        : emailId && /^\d{1,12}$/.test(String(emailId)) ? (await db.query("SELECT parsed, causes FROM inbound_emails WHERE id=$1 AND firm_id=$2", [+emailId, F])).rows[0] : null;
+      const no = pre ? (pre.cause_no || noticeOf(pre, null).cause_no) : "";
+      if (no && !isPre(no) && !dry) await causeLock(db, F, null, no); }
     let s = null;
     if (sugId) {
       const p = [+sugId, F];
@@ -244,6 +294,45 @@ async function link(req, { emailId, caseId, sugId = null, strict = true, move = 
   return res;
 }
 
+// ---------- a cause # typed on the case page (owner decision Dec 9, 2026: "Need to edit by the atty") ----------
+// The case was just given a real cause # (or moved county) by a person, inside the caller's transaction (db). The same attach
+// as Link, limited to what this person may decide (Dec 9 review): the stored court emails naming that cause # from the case's
+// county (or naming no county) that they can already read (their own mailbox; the shared inbox when they handle court notices;
+// a firm admin: any of the firm's), except one this case was moved off; and their own questions waiting on that cause # (a firm
+// admin: everyone's). Another attorney's question for that number stays open on their Today and goes to a firm admin as a
+// "taken" card (this case already has the cause #, theirs looks like it), so nobody's email is moved off without them.
+// After COMMIT the caller runs applyAfter(c, fresh).
+async function attachForCause(db, user, c, cause, county) {
+  const F = user.firm_id; cause = up(cause);
+  if (!cause || isPre(cause)) return { attached: [], fresh: [], questions: 0, sent_admin: 0 };
+  const admin = user.role === "admin", p = [F, cause, county, c.id];
+  let mine = "TRUE";
+  if (!admin) { p.push(user.id, courtHandler(user)); mine = `(e.user_id=$5 OR ($6 AND e.shared AND e.user_id IS NULL))`; }
+  const ids = (await db.query(`SELECT e.id FROM inbound_emails e WHERE e.firm_id=$1 AND $2 = ANY(e.causes) AND (e.parsed->>'county' IS NULL OR lower(e.parsed->>'county') = lower($3))
+      AND COALESCE(e.routed,'') <> 'duplicate' AND NOT ($4::int = ANY(COALESCE(e.unlinked_case_ids,'{}'))) AND ${mine}`, p)).rows.map(r => +r.id);
+  const had = new Set(ids.length ? (await db.query("SELECT id FROM inbound_emails WHERE id = ANY($1::bigint[]) AND $2::int = ANY(COALESCE(matched_case_ids,'{}'))", [ids, c.id])).rows.map(r => +r.id) : []);
+  const attached = await attach(db, F, c, ids);
+  const sp = [F, c.id, user.id, cause, county];
+  // the questions are locked SKIP LOCKED: one someone is answering right now is theirs to settle (no waiting, no deadlock)
+  const qs = await db.query(`UPDATE court_link_suggestions SET status='linked', case_id=$2, decided_by=$3, decided_at=now() WHERE id IN (SELECT s.id FROM court_link_suggestions s WHERE s.firm_id=$1 AND s.status='pending'
+      AND upper(s.cause_no)=$4 AND (s.county IS NULL OR lower(s.county) = lower($5)) AND ${sugCond(user, sp, "s")} FOR UPDATE SKIP LOCKED) AND status='pending'`, sp);
+  // the questions left: other people's. Each stays pending for them; a firm admin gets a card naming both cases (the case it
+  // looks like, from the question's likely matches, and this case), once per pair
+  let sent = 0;
+  const others = (await db.query(`SELECT * FROM court_link_suggestions WHERE firm_id=$1 AND status='pending' AND upper(cause_no)=$2 AND (county IS NULL OR lower(county) = lower($3)) FOR UPDATE SKIP LOCKED`, [F, cause, county])).rows;
+  for (const o of others) {
+    const ids2 = (o.candidates || []).map(x => +x.id).filter(Boolean);
+    const a = ids2.length ? (await db.query(`SELECT id FROM cases WHERE id = ANY($1::int[]) AND firm_id=$2 AND id<>$3 AND merged_into IS NULL AND stage IS DISTINCT FROM 'Closed' AND (cause_no ~* '^PRE-' OR btrim(cause_no)='')
+        ORDER BY array_position($1::int[], id) LIMIT 1`, [ids2, F, c.id])).rows[0] : null;
+    if (!a) continue;
+    if ((await db.query("SELECT 1 FROM court_link_suggestions WHERE firm_id=$1 AND status='taken' AND case_id=$2 AND other_case_id=$3", [F, a.id, c.id])).rowCount) continue;
+    await db.query(`INSERT INTO court_link_suggestions(firm_id, user_id, email_id, cause_no, county, court, style, next_setting, candidates, status, case_id, other_case_id, decided_by, decided_at, via)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'taken',$10,$11,$12,now(),'typed')`, [F, o.user_id, o.email_id, o.cause_no, o.county, o.court, o.style, o.next_setting, JSON.stringify(o.candidates || []), a.id, c.id, user.id]);
+    sent++;
+  }
+  return { attached, fresh: attached.filter(x => !had.has(+x.id)), questions: qs.rowCount, sent_admin: sent };
+}
+
 // ---------- "It's a new case": exactly as the old path would have made it ----------
 async function makeNew(req, sugId, body, audit) {
   const user = req.user, F = user.firm_id;
@@ -316,7 +405,9 @@ async function mergePreview(user, srcId, tgtId) {
   const law = user.role !== "paralegal", items = [];
   for (const [t, name, money] of MOVE) { if (money && !law) continue; const n = (await q(`SELECT count(*)::int n FROM ${t} WHERE case_id=$1`, [src.id])).rows[0].n; if (n) items.push({ name, n }); }
   const people = (await q("SELECT count(*)::int n FROM case_contacts WHERE case_id=$1", [src.id])).rows[0].n; if (people) items.push({ name: "People", n: people });
-  const emails = (await q(`SELECT count(*)::int n FROM inbound_emails e WHERE e.firm_id=$1 AND NOT ($2 = ANY(COALESCE(e.unlinked_case_ids,'{}'))) AND ($2 = ANY(e.matched_case_ids) OR (upper($3) = ANY(e.causes) AND lower(e.parsed->>'county') = lower($4)))`, [user.firm_id, src.id, src.cause_no, src.county])).rows[0].n;
+  // the same emails the merge moves (and the case page shows): not one still waiting on an outsider's question (Dec 9 final review)
+  const emails = (await q(`SELECT count(*)::int n FROM inbound_emails e WHERE e.firm_id=$1 AND NOT ($2 = ANY(COALESCE(e.unlinked_case_ids,'{}'))) AND ($2 = ANY(e.matched_case_ids) OR (upper($3) = ANY(e.causes) AND lower(e.parsed->>'county') = lower($4)
+      AND ${notWaitingElse(user, "e", "$2::int", "$5::int")}))`, [user.firm_id, src.id, src.cause_no, src.county, src.user_id])).rows[0].n;
   if (emails) items.push({ name: "Court emails", n: emails });
   const links = (await q("SELECT count(*)::int n FROM case_links WHERE case_id=$1 AND revoked_at IS NULL", [src.id])).rows[0].n;
   return { source: { id: src.id, label: label(src), cause_no: isPre(src.cause_no) ? null : src.cause_no }, target: { id: tgt.id, label: label(tgt), cause_no: isPre(tgt.cause_no) ? null : tgt.cause_no },
@@ -341,7 +432,8 @@ async function merge(req, srcId, tgtId, audit) {
     // court emails: onto the target, off the source (also the ones that only matched by cause #)
     const em = await db.query(`UPDATE inbound_emails e SET matched_case_ids = array(SELECT DISTINCT x FROM unnest(array_remove(COALESCE(e.matched_case_ids,'{}'), $2::int) || ARRAY[$3::int]) x),
         unlinked_case_ids = array(SELECT DISTINCT x FROM unnest(array_remove(COALESCE(e.unlinked_case_ids,'{}'), $3::int) || ARRAY[$2::int]) x)
-      WHERE e.firm_id=$1 AND NOT ($2 = ANY(COALESCE(e.unlinked_case_ids,'{}'))) AND ($2 = ANY(e.matched_case_ids) OR (upper($4) = ANY(e.causes) AND lower(e.parsed->>'county') = lower($5)))`, [F, src.id, tgt.id, src.cause_no, src.county]);
+      WHERE e.firm_id=$1 AND NOT ($2 = ANY(COALESCE(e.unlinked_case_ids,'{}'))) AND ($2 = ANY(e.matched_case_ids) OR (upper($4) = ANY(e.causes) AND lower(e.parsed->>'county') = lower($5)
+        AND ${notWaitingElse(user, "e", "$2::int", "$6::int")}))`, [F, src.id, tgt.id, src.cause_no, src.county, src.user_id]);   // as the preview counted
     if (em.rowCount) moved["Court emails"] = em.rowCount;
     await db.query("UPDATE court_link_suggestions SET case_id=$2 WHERE case_id=$1", [src.id, tgt.id]);
     // cases merged into the source earlier now point at the target (and say so)
@@ -436,15 +528,17 @@ function mount(app, { requireAuth, wrap, audit }) {
     const attorneys = req.user.role === "admin" ? (await q("SELECT id, name FROM users WHERE firm_id=$1 AND active AND role = ANY($2) ORDER BY name", [req.user.firm_id, LAWYER_ROLES])).rows : [];
     // a firm admin also sees questions closed as "taken": an attorney's case before filing vs. another attorney's case that
     // already has the cause # — merge them (from the first case's page) or mark it done
-    const taken = req.user.role === "admin" ? (await q(`SELECT s.id, s.cause_no, s.decided_at, d.name AS who, a.id AS a_id, a.style AS a_style, a.county AS a_county, ua.name AS a_att,
+    // one card per pair of cases (an attorney's "Send to firm admin" and a cause # typed on the other case can both make one)
+    const taken = req.user.role === "admin" ? (await q(`SELECT * FROM (SELECT DISTINCT ON (s.case_id, s.other_case_id) s.id, s.cause_no, s.decided_at, s.via, d.name AS who, a.id AS a_id, a.style AS a_style, a.county AS a_county, ua.name AS a_att,
         b.id AS b_id, b.style AS b_style, b.county AS b_county, ub.name AS b_att
       FROM court_link_suggestions s JOIN cases a ON a.id=s.case_id JOIN cases b ON b.id=s.other_case_id LEFT JOIN users d ON d.id=s.decided_by LEFT JOIN users ua ON ua.id=a.user_id LEFT JOIN users ub ON ub.id=b.user_id
-      WHERE s.firm_id=$1 AND s.status='taken' AND a.merged_into IS NULL AND a.stage IS DISTINCT FROM 'Closed' AND (a.cause_no ~* '^PRE-' OR btrim(a.cause_no)='') ORDER BY s.decided_at DESC LIMIT 20`, [req.user.firm_id])).rows : [];
+      WHERE s.firm_id=$1 AND s.status='taken' AND a.merged_into IS NULL AND a.stage IS DISTINCT FROM 'Closed' AND (a.cause_no ~* '^PRE-' OR btrim(a.cause_no)='') ORDER BY s.case_id, s.other_case_id, s.decided_at DESC) t ORDER BY decided_at DESC LIMIT 20`, [req.user.firm_id])).rows : [];
     res.json({ suggestions: await pending(req.user), attorneys, taken });
   }));
   app.post("/api/court-links/:id/settle", requireAuth, wrap(async (req, res) => {
     if (req.user.role !== "admin") return res.status(403).json({ error: "Only a firm admin can do this." });
-    const r = await q("UPDATE court_link_suggestions SET status='settled', decided_by=$3, decided_at=now() WHERE id=$1 AND firm_id=$2 AND status='taken' RETURNING id", [+req.params.id || 0, req.user.firm_id, req.user.id]);
+    const r = await q(`UPDATE court_link_suggestions s SET status='settled', decided_by=$3, decided_at=now() FROM court_link_suggestions t WHERE t.id=$1 AND t.firm_id=$2 AND t.status='taken'
+      AND s.firm_id=t.firm_id AND s.status='taken' AND s.case_id IS NOT DISTINCT FROM t.case_id AND s.other_case_id IS NOT DISTINCT FROM t.other_case_id RETURNING s.id`, [+req.params.id || 0, req.user.firm_id, req.user.id]);   // the card's pair, all of its rows
     if (!r.rowCount) return res.status(404).json({ error: "Not found" });
     await audit(req, "court_link_settled", { suggestion: r.rows[0].id }); res.json({ ok: true });
   }));
@@ -544,4 +638,4 @@ function mount(app, { requireAuth, wrap, audit }) {
   }));
 }
 
-module.exports = { mount, link, mergedWrite, candidates, pendingFor, dismissedFor, suggestFor, emailCond, emailSeen, nameTokens, scoreNames, courtHandler };
+module.exports = { mount, link, attachForCause, notWaitingElse, applyAfter, normCause, fakeCause, causeLock, causeTaken, insertCase, mergedWrite, candidates, pendingFor, dismissedFor, suggestFor, emailCond, emailSeen, nameTokens, scoreNames, courtHandler };

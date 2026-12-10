@@ -227,7 +227,8 @@ const ICON = {
   mail: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3.5 6.5l8.5 6.5 8.5-6.5"/>',
   back: '<path d="M15 6l-6 6 6 6"/>',
   chev: '<path d="M9 6l6 6-6 6"/>',
-  text: '<path d="M4 5h16v11H9l-5 4z"/>'
+  text: '<path d="M4 5h16v11H9l-5 4z"/>',
+  edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>'
 };
 const ic = (k, s = 18, w = 1.75) => `<svg aria-hidden="true" width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round">${ICON[k] || ""}</svg>`;
 const initials = n => String(n || "").split(/\s+/).filter(Boolean).slice(0, 2).map(x => x[0].toUpperCase()).join("") || "?";
@@ -1022,7 +1023,7 @@ function caseForm(c) {
   return `<form><div class="grid">
    <div><label for="cfCo${c ? c.id : ""}">County</label><select name="county" id="cfCo${c ? c.id : ""}" ${c ? "disabled" : ""}>${c ? `<option selected>${esc(c.county)}</option>` : countyOptions(defCounty, "Pick a county")}</select></div>
    <div><label for="cfStage${c ? c.id : ""}">Stage</label><select name="stage" id="cfStage${c ? c.id : ""}"${c?.stage === "Closed" ? ` disabled aria-describedby="cfStageN${c.id}"` : ""}><option value="">Choose a stage</option>${(META.stages || []).filter(t => t !== "Closed" || c?.stage === "Closed" || (!c && me.role === "admin")).map(t => `<option ${c?.stage === t ? "selected" : ""}>${esc(t)}</option>`).join("")}</select>${c?.stage === "Closed" ? `<div class="mute" id="cfStageN${c.id}" style="font-size:12.5px;margin-top:2px">${me.role === "admin" ? "Reopen it from the case card or the case page." : "Closed. Only a firm admin can reopen it."}</div>` : c ? `<div class="mute" style="font-size:12.5px;margin-top:2px">To close: open the case${me.role === "admin" ? " and pick Closed" : " (firm admin only)"}.</div>` : ""}</div>
-   <div><label>Cause #${c && /^PRE-/.test(c.cause_no) ? " (add it once filed)" : c ? "" : " (blank if not filed yet)"}</label><input name="cause_no" value="${c && /^PRE-/.test(c.cause_no) ? "" : v("cause_no")}" ${c && !/^PRE-/.test(c.cause_no) ? "disabled" : ""} placeholder="${c && /^PRE-/.test(c.cause_no) ? "Not filed yet" : "e.g. C-1234-26-G"}"></div>
+   <div><label>Cause #${c && /^PRE-/.test(c.cause_no) ? " (add it once filed)" : c ? "" : " (blank if not filed yet)"}</label><input name="cause_no" value="${c && /^PRE-/.test(c.cause_no) ? "" : v("cause_no")}" ${c && (!/^PRE-/.test(c.cause_no) || me.role === "paralegal") ? "disabled" : ""} placeholder="${c && /^PRE-/.test(c.cause_no) ? "Not filed yet" : "e.g. C-1234-26-G"}"></div>
    <div class="full"><label>Style (e.g. Smith v. Jones)</label><input name="style" value="${v("style")}"></div>
    <div><label>Court</label><input name="court" value="${v("court")}" placeholder="275th District Court"></div>
    <div><label>Case type</label><select name="case_type"><option value=""></option>${TYPES.map(t => `<option ${c?.case_type === t ? "selected" : ""}>${t}</option>`).join("")}</select></div>

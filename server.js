@@ -556,11 +556,13 @@ const CASE_COLS = ["county", "cause_no", "court", "style", "case_type", "filed_d
 // The firm's own case stages, in order (the Cases list sorts by this). "Status" stays what the court says.
 const STAGES = ["Intake", "Pre-litigation", "Demand / negotiation", "Filed – pleadings", "Discovery", "Motions", "Mediation", "Trial preparation", "Trial", "Post-trial / appeal", "Settled", "Closed"];
 const PRE_FILING = ["Intake", "Pre-litigation", "Demand / negotiation"];   // no cause # yet: the app holds a PRE- number until it's filed
+const CL = require("./courtlink");   // cause # spelling, look-alike check, per-number lock (Dec 9 review)
 const countyOf = v => COUNTIES.find(x => x.toLowerCase() === String(v || "").trim().toLowerCase().replace(/\s+county$/, "")) || null;   // "dallas county" → "Dallas"
 const preCause = () => "PRE-" + new Date().toISOString().slice(2, 7).replace("-", "") + "-" + crypto.randomBytes(3).toString("hex").toUpperCase();
 function cleanCase(b) {
   const o = {};
   for (const k of CASE_COLS) if (b[k] !== undefined) o[k] = typeof b[k] === "string" ? b[k].trim().slice(0, 500) : b[k];
+  if (typeof o.cause_no === "string") o.cause_no = CL.normCause(o.cause_no);   // trimmed, upper case, plain dashes (Dec 9 review)
   if (o.filed_date === "") o.filed_date = null;
   if (o.filed_date && !/^\d{4}-\d{2}-\d{2}$/.test(o.filed_date)) o.filed_date = null;
   if ("tracked" in o) o.tracked = !!o.tracked;
@@ -634,54 +636,105 @@ app.get("/api/cases", requireAuth, wrap(async (req, res) => {
 }));
 app.post("/api/cases", requireAuth, wrap(async (req, res) => {
   const c = cleanCase(req.body || {});
-  if (!c.cause_no && PRE_FILING.includes(c.stage)) c.cause_no = preCause();   // not filed yet
   // county: any capitalization, with or without a trailing " County" (same as the CSV import, Dec 9, 2026)
   if (c.county) { const k = countyOf(c.county); if (!k) return res.status(400).json({ error: "Pick a Texas county." }); c.county = k; }
+  if (c.cause_no && CL.fakeCause(c.cause_no)) return res.status(400).json({ error: "Enter the real cause # from the court. Not filed yet? Leave it blank." });
+  if (!c.cause_no && PRE_FILING.includes(c.stage)) c.cause_no = preCause();   // not filed yet
   if (!c.county || !c.cause_no) return res.status(400).json({ error: c.county ? "Add the cause #. Not filed yet? Set the stage to Intake, Pre-litigation or Demand / negotiation and leave the cause # blank." : "County is required." });
   if (c.stage === "Closed" && req.user.role !== "admin") return res.status(403).json({ error: ADMIN_CLOSE, code: "ADMIN_ONLY" });   // an old matter added as closed: firm admins only
   if (c.stage === "Closed") c.closed_why = `Added as closed by ${req.user.name}`;
   const cols = Object.keys(c);
-  const { rows } = await q(`INSERT INTO cases(firm_id,user_id,source,${cols.join(",")}) VALUES($1,$2,'manual',${cols.map((_, i) => "$" + (i + 3)).join(",")})
-    ON CONFLICT(firm_id,county,cause_no) DO NOTHING RETURNING *`, [req.user.firm_id, req.user.id, ...cols.map(k => c[k])]);
-  if (!rows[0]) return res.status(409).json({ error: "That cause # is already in your firm's list for this county." });
+  // the same number in another spelling (letter case) counts as taken: checked under the per-number lock (courtlink.insertCase)
+  // the creator's own court emails / Today questions waiting on this number come with it (courtlink.attachForCause, Dec 9 final review)
+  const ins = await CL.insertCase(req.user.firm_id, c.county, c.cause_no, `INSERT INTO cases(firm_id,user_id,source,${cols.join(",")}) VALUES($1,$2,'manual',${cols.map((_, i) => "$" + (i + 3)).join(",")})
+    ON CONFLICT(firm_id,county,cause_no) DO NOTHING RETURNING *`, [req.user.firm_id, req.user.id, ...cols.map(k => c[k])], req.user);
+  if (!ins.row) return res.status(409).json({ error: "That cause # is already in your firm's list for this county." });
+  const rows = [ins.row];
   await audit(req, "case_added", { id: rows[0].id, county: c.county, cause_no: c.cause_no });
+  if (ins.linked && ins.linked.emails) await audit(req, "court_email_linked", { case: rows[0].id, cause_no: c.cause_no, set_cause: false, typed: true, emails: ins.linked.emails, subject: ins.linked.subject });
   if (rows[0].stage !== "Closed") await practice.onCaseCreated(rows[0], req.user.id);   // no new-case to-dos on a matter added as closed
-  res.json({ case: rows[0] });
+  res.json({ case: ins.linked ? ((await q("SELECT * FROM cases WHERE id=$1", [rows[0].id])).rows[0] || rows[0]) : rows[0], ...(ins.linked ? { linked: ins.linked } : {}) });
 }));
 app.patch("/api/cases/:id", requireAuth, wrap(async (req, res) => {
   if (!(await caseSeen(req.user, req.params.id))) return res.status(404).json(NOT_FOUND);
-  const c = cleanCase(req.body || {}); delete c.county; delete c.cause_no;
-  // A case added before filing holds a PRE- number: the real cause # can be filled in once (only then).
-  const nc = String((req.body || {}).cause_no || "").trim().slice(0, 500);
-  if (nc) { const cur = (await q("SELECT cause_no FROM cases WHERE id=$1 AND firm_id=$2", [+req.params.id, req.user.firm_id])).rows[0];
-    if (cur && /^PRE-/.test(cur.cause_no) && nc !== cur.cause_no) {
-      if (/^PRE-/i.test(nc)) return res.status(400).json({ error: "Enter the real cause # from the court." });
-      c.cause_no = nc;
-    } }
-  if (!Object.keys(c).length) return res.status(400).json({ error: "Nothing to update" });
+  const body = req.body || {};
+  const c = cleanCase(body); delete c.county; delete c.cause_no;
+  // Court cause # and county (owner decision Dec 9, 2026: "Need to edit by the atty"): attorneys, partners, managers and admins
+  // may set or change them (paralegals: 403); the county is any Texas county; a cause # already on another case in that county is
+  // refused (merge them instead); a filed case can't lose its cause #. A PRE- case typed a real cause # gets the court emails
+  // and questions waiting on it, the same as Link (courtlink.attachForCause). Who changed what: case_changes (database trigger,
+  // tcd_case_log) + audit case_identity_changed.
+  const wantCause = typeof body.cause_no === "string" || typeof body.cause_no === "number" ? CL.normCause(body.cause_no) : null;
+  const wantCounty = typeof body.county === "string" && body.county.trim() ? body.county : null;
+  if (!Object.keys(c).length && wantCause === null && wantCounty === null) return res.status(400).json({ error: "Nothing to update" });
   const was = "next_setting" in c ? (await q("SELECT next_setting FROM cases WHERE id=$1 AND firm_id=$2", [+req.params.id, req.user.firm_id])).rows[0] : null;
+  const isPreNo = v => /^PRE-/i.test(String(v || "")) || !String(v || "").trim();
   // the update runs in its own transaction that names the person, so the activity log records who changed what
-  let rows, rbErr, closing = null; const cl = await pool.connect();
+  let rows, rbErr, closing = null, ident = null, linked = null; const cl = await pool.connect();
   try { await cl.query("BEGIN"); await cl.query("SELECT set_config('tcd.uid', $1, true)", [String(req.user.id)]);
-    // Closing and reopening: firm admins only, and closing checks what's still open on the case (Steve, Nov 20, 2026)
-    if ("stage" in c) {
-      const cur = (await cl.query("SELECT * FROM cases WHERE id=$1 AND firm_id=$2 FOR UPDATE", [+req.params.id, req.user.firm_id])).rows[0];
-      if (cur) closing = await closeGate(req, cur, c, cl);
+    // one lock order everywhere (Dec 9 final review): the per-cause # lock first, then the case row, then its questions
+    if (wantCause !== null || wantCounty !== null) {
+      const lockNo = wantCause && !CL.fakeCause(wantCause) ? wantCause : (await cl.query("SELECT cause_no FROM cases WHERE id=$1 AND firm_id=$2", [+req.params.id, req.user.firm_id])).rows[0]?.cause_no;
+      if (lockNo && !isPreNo(lockNo)) await CL.causeLock(cl, req.user.firm_id, null, lockNo);
     }
+    const cur = ("stage" in c || wantCause !== null || wantCounty !== null) ? (await cl.query("SELECT * FROM cases WHERE id=$1 AND firm_id=$2 FOR UPDATE", [+req.params.id, req.user.firm_id])).rows[0] : null;
+    if (cur && (wantCause !== null || wantCounty !== null)) {
+      let nc = cur.cause_no, nco = cur.county;
+      if (wantCause !== null) {
+        if (!wantCause) { if (!isPreNo(cur.cause_no)) throw refuse(400, { error: "A filed case keeps its court cause #. To fix a typo, type the correct number.", code: "CAUSE_REQUIRED" }); }
+        else if (wantCause !== String(cur.cause_no || "").toUpperCase()) {
+          if (CL.fakeCause(wantCause)) throw refuse(400, { error: "Enter the real cause # from the court." });   // PRE-…, PRE–…, PRE 123, MERGED-…
+          nc = wantCause;
+        }
+      }
+      if (wantCounty !== null) { nco = countyOf(wantCounty); if (!nco) throw refuse(400, { error: "Pick a Texas county." }); }
+      if (nc !== cur.cause_no || nco !== cur.county) {
+        if (req.user.role === "paralegal") throw refuse(403, { error: "Only an attorney can change the court cause # or the county.", code: "LAWYER_ONLY" });
+        if (cur.stage === "Closed" && req.user.role !== "admin") throw refuse(403, { error: "This case is closed. Only a firm admin can change its cause # or county.", code: "ADMIN_ONLY" });
+        // the number in that county, any letter case, checked under the per-number lock (no unique index on upper(): see courtlink)
+        if (!isPreNo(nc)) { if (nc !== wantCause) await CL.causeLock(cl, req.user.firm_id, null, nc);   // (taken above when typed)
+          const other = await CL.causeTaken(cl, req.user.firm_id, nco, nc, cur.id);
+          if (other) { const op = [other.id, req.user.firm_id];
+            const sees = (await cl.query(`SELECT 1 FROM cases c WHERE c.id=$1 AND c.firm_id=$2 AND ${access.caseCond(req.user, "c", op)}`, op)).rowCount;
+            throw refuse(409, sees ? { error: `Another case in ${nco} County already has cause # ${nc} — use Merge on one of them.`, code: "CAUSE_TAKEN" }
+              : { error: `Another attorney's case already has cause # ${nc}. Ask a firm admin to merge.`, code: "CAUSE_TAKEN_OTHER" }); } }
+        if (nc !== cur.cause_no) c.cause_no = nc;
+        if (nco !== cur.county) c.county = nco;
+        ident = { cause_from: cur.cause_no, cause_to: nc, county_from: cur.county, county_to: nco };
+      }
+    }
+    if (!Object.keys(c).length) throw refuse(400, { error: "Nothing changed." });
+    // Closing and reopening: firm admins only, and closing checks what's still open on the case (Steve, Nov 20, 2026)
+    if ("stage" in c && cur) closing = await closeGate(req, cur, c, cl);
     const cols = Object.keys(c);
     ({ rows } = await cl.query(`UPDATE cases SET ${cols.map((k, i) => `${k}=$${i + 3}`).join(",")}, updated_at=now() WHERE id=$1 AND firm_id=$2 RETURNING *`,
       [+req.params.id, req.user.firm_id, ...cols.map(k => c[k])]));
+    // a real cause # now on the case: the court emails and Today questions waiting on it come to this case (county-checked)
+    if (ident && rows[0] && !isPreNo(ident.cause_to)) linked = await require("./courtlink").attachForCause(cl, req.user, rows[0], ident.cause_to, ident.county_to);
     await cl.query("COMMIT"); }
-  catch (e) { await cl.query("ROLLBACK").catch(x => { rbErr = x; }); if (e.code === "23505") return res.status(409).json({ error: "That cause # is already on another case in your firm for this county." }); if (e.reply) return res.status(e.status).json(e.reply); throw e; }
+  catch (e) { await cl.query("ROLLBACK").catch(x => { rbErr = x; });
+    if (e.code === "23505") return res.status(409).json({ error: ident ? `Another case in ${ident.county_to} County already has cause # ${ident.cause_to} — use Merge on one of them.` : "That cause # is already on another case in your firm for this county.", code: "CAUSE_TAKEN" });
+    if (e.reply) return res.status(e.status).json(e.reply); throw e; }
   finally { cl.release(rbErr); }   // a connection that couldn't roll back is closed, not reused
   if (!rows[0]) return res.status(404).json({ error: "Not found" });
+  if (ident) await audit(req, "case_identity_changed", { case_id: rows[0].id, ...ident });
+  if (linked) {
+    if (linked.attached.length) await audit(req, "court_email_linked", { case: rows[0].id, cause_no: String(ident.cause_to).toUpperCase(), set_cause: true, typed: true, emails: linked.attached.length, subject: String(linked.attached[0].subject || "").slice(0, 200) });
+    // court dates the emails put on the calendar: hearings from a clerk's settings table (events) or the notice's next setting
+    const hearings = async () => +(await q("SELECT count(*) n FROM events WHERE case_id=$1 AND kind='hearing'", [rows[0].id])).rows[0].n;
+    const h0 = await hearings(), ns0 = rows[0].next_setting || null;
+    await require("./courtlink").applyAfter(rows[0], linked.fresh);
+    rows[0] = (await q("SELECT * FROM cases WHERE id=$1", [rows[0].id])).rows[0] || rows[0];   // next setting / alert from the emails
+    const added = Math.max(0, (await hearings()) - h0);
+    linked = { emails: linked.attached.length, questions: linked.questions, sent_admin: linked.sent_admin, hearings: added || ((rows[0].next_setting || null) !== ns0 && rows[0].next_setting ? 1 : 0) };
+  }
   if (closing && closing.override) await audit(req, "case_close_override", { case_id: rows[0].id, reason: closing.override.reason, open: closing.override.open });
   else if (closing && closing.closed) await audit(req, "case_closed", { case_id: rows[0].id });
   if (closing && closing.reopened) await audit(req, "case_reopened", { case_id: rows[0].id, stage: rows[0].stage });
   // activity log: a next setting typed by a person (court emails and syncs record their own)
   if (was && (was.next_setting || null) !== (rows[0].next_setting || null)) await q("INSERT INTO case_changes(case_id, field, old_value, new_value, user_id) VALUES($1,'next_setting',$2,$3,$4)", [rows[0].id, was.next_setting, rows[0].next_setting, req.user.id]).catch(() => {});
   await audit(req, "case_updated", { id: rows[0].id, fields: Object.keys(c).filter(k => k !== "closed_why") });   // fields only, never the note text
-  res.json({ case: rows[0] });
+  res.json({ case: rows[0], ...(linked ? { linked } : {}) });
 }));
 // The court shows the case final but the admin isn't closing it (an appeal pending, a motion for new trial…): firm admins
 // may clear the ready-to-close flag with a reason; audited and shown in the Activity log. A new final court status flags it again.
@@ -812,6 +865,7 @@ app.post("/api/cases/import", requireAuth, wrap(async (req, res) => {
   for (const r of rows.slice(1, 2001)) {
     const o = {}; head.forEach((h, i) => { if (CASE_COLS.includes(h)) o[h] = r[i]; });
     const c = cleanCase(o);
+    if (c.cause_no && CL.fakeCause(c.cause_no)) { skipped.push(`${c.cause_no}: not a court cause # (leave it blank for a case not filed yet)`); continue; }
     if (!c.cause_no && PRE_FILING.includes(c.stage)) c.cause_no = preCause();   // not filed yet
     const county = COUNTIES.find(x => x.toLowerCase() === String(c.county || "").toLowerCase().replace(/\s*county$/, ""));
     if (!county || !c.cause_no) { skipped.push(`${c.cause_no || "?"}: missing county/cause #`); continue; }
@@ -825,8 +879,9 @@ app.post("/api/cases/import", requireAuth, wrap(async (req, res) => {
     if (c.stage === "Closed") c.closed_why = `Imported as closed by ${req.user.name}`;
     c.county = county;
     const cols = Object.keys(c);
-    const ins = await q(`INSERT INTO cases(firm_id,user_id,source,${cols.join(",")}) VALUES($1,$2,'csv',${cols.map((_, i) => "$" + (i + 3)).join(",")}) ON CONFLICT DO NOTHING RETURNING *`,
-      [req.user.firm_id, req.user.id, ...cols.map(k => c[k])]);
+    const one = await CL.insertCase(req.user.firm_id, county, c.cause_no, `INSERT INTO cases(firm_id,user_id,source,${cols.join(",")}) VALUES($1,$2,'csv',${cols.map((_, i) => "$" + (i + 3)).join(",")}) ON CONFLICT DO NOTHING RETURNING *`,
+      [req.user.firm_id, req.user.id, ...cols.map(k => c[k])], req.user);   // any letter case of a number already on the list is skipped; the importer's waiting court emails come with it
+    const ins = one.row ? { rowCount: 1, rows: [one.row] } : { rowCount: 0, rows: [] };
     if (ins.rowCount) { added++;
       // the flag for the admin's close-out (the database sets it itself for a final court status)
       if (closedRow && !ins.rows[0].close_ready_at) await q("UPDATE cases SET close_ready_at=now(), close_ready_why=$2 WHERE id=$1", [ins.rows[0].id, `Imported as Closed by ${req.user.name}`]);
@@ -1304,6 +1359,8 @@ app.use((err, req, res, next) => {
   if (err instanceof cl.CLError) return res.status(err.status || 502).json({ error: err.message });
   if (err && (err.type === "entity.parse.failed" || err.type === "entity.too.large")) { console.warn(`[http] ${err.type} on ${req.method} ${redactPath(req.path)}`); return res.status(err.status || 400).json({ error: "Bad request" }); }
   if (err && err.status >= 400 && err.status < 500 && err.message && !err.type) return res.status(err.status).json({ error: err.message });   // a plain-English refusal raised on purpose
+  // two saves crossed on the same case / cause # (Postgres picked one to stop): nothing was saved by the stopped one
+  if (err && (err.code === "40P01" || err.code === "55P03")) { console.warn(`[db] ${err.code} on ${req.method} ${redactPath(req.path)}`); return res.status(409).json({ error: "Someone else is saving this case right now — try again.", code: "BUSY" }); }
   if (err && err.status === 503 && err.message && !err.type) return res.status(503).json({ error: err.message, code: err.code });   // "AI isn't on" and similar, raised on purpose
   console.error(err);
   res.status(500).json({ error: "Server error" });
