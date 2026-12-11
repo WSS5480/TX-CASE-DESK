@@ -19,6 +19,34 @@
   const countySelect = (list, sel) => `<select name="county" aria-label="County"><option value="">All counties</option>${list.map(c => `<option ${sel === c ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>`;
   addEventListener("tcd:cases", () => { caseCache = null; });
   async function loadCases() { if (!caseCache || Date.now() - caseAt > 60e3) { caseCache = (await api("/api/cases?view=firm")).cases; caseAt = Date.now(); } return caseCache; }
+  // Merge case srcId into tgtId: preview what moves (incl. a cause # and county moving), confirm, merge, open the kept case.
+  // Errors always show in the sheet (a refused preview no longer looks like a dead button — Dec 11, 2026).
+  async function mergeSheet(srcId, tgtId, after) {
+    const sh = $("#sheet");
+    if (sh.hidden) openSheet("Merge these cases?", `<p class="mute">Checking…</p>`);
+    let pv;
+    try { pv = await api(`/api/cases/${srcId}/merge-preview?into=${tgtId}`); }
+    catch (e) { sh.innerHTML = `<div class="sh"><h2>Can't merge these cases</h2><button type="button" class="iconb" id="shX" aria-label="Close">${ic("close", 20, 2)}</button></div><p class="err" role="alert" style="overflow-wrap:anywhere">${esc(e.message)}</p><div class="mgbtns"><button type="button" class="btn ghost" id="mgX">Close</button></div>`;
+      sh.querySelector("#shX").onclick = closeSheet; sh.querySelector("#mgX").onclick = closeSheet; return; }
+    const cm = pv.county_moves;
+    sh.innerHTML = `<div class="sh"><h2>Merge these cases?</h2><button type="button" class="iconb" id="shX" aria-label="Close">${ic("close", 20, 2)}</button></div>
+      <p style="margin:0;overflow-wrap:anywhere">Move everything from <b>${esc(pv.source.label)}</b> into <b>${esc(pv.target.label)}</b>.</p>
+      ${pv.items.length ? `<ul class="mgsum">${pv.items.map(i => `<li>${esc(i.name)}: ${i.n}</li>`).join("")}</ul>` : `<p class="mute">Nothing on that case yet besides its details.</p>`}
+      ${pv.cause_moves ? `<p style="margin:6px 0;overflow-wrap:anywhere">Cause # <b>${esc(pv.cause_moves)}</b> moves to ${esc(pv.target.label)}, so later court emails go there.</p>` : ""}
+      ${cm ? `<p style="margin:6px 0">${esc(pv.target.label)} moves from <b>${esc(cm.from)} County</b> to <b>${esc(cm.to)} County</b>, where the court filed it.</p>` : ""}
+      ${pv.notes ? `<p class="mute" style="margin:6px 0">Its notes are added at the end of the kept case's notes, under "Merged from …".</p>` : ""}
+      ${pv.links_off ? `<p class="mute" style="margin:6px 0">${pv.links_off} client / co-counsel link${pv.links_off === 1 ? "" : "s"} on it will stop working. Make new ones on the kept case if needed.</p>` : ""}
+      <p class="mute" style="margin:6px 0">${esc(pv.source.label)} is then closed ("Merged into …") and kept as a record. Both cases' Activity logs show the merge.</p>
+      <div class="err" id="mgErr" role="alert"></div>
+      <div class="mgbtns"><button type="button" class="btn" id="mgDo">Merge</button><button type="button" class="btn ghost" id="mgX">Cancel</button></div>`;
+    sh.querySelector("#shX").onclick = closeSheet; sh.querySelector("#mgX").onclick = closeSheet;
+    const go = sh.querySelector("#mgDo"); go.focus();
+    go.onclick = async () => { go.disabled = true;
+      try { const r = await api(`/api/cases/${srcId}/merge`, { method: "POST", body: { into: tgtId } }); if (after) await after(r);
+        closeSheet(); caseCache = null; dispatchEvent(new Event("tcd:cases"));
+        toast(r.cause_moved ? `Merged — this case now has cause # ${r.cause_moved}${cm ? ` in ${cm.to} County` : ""}.` : "Merged"); caseHub(tgtId); }
+      catch (e) { sh.querySelector("#mgErr").textContent = e.message; go.disabled = false; } };
+  }
   const caseOptions = (cs, sel) => `<option value="">— No case —</option>` + cs.map(c => `<option value="${c.id}" ${+sel === c.id ? "selected" : ""}>${esc(c.cause_no)} · ${esc((c.style || "").slice(0, 50))}</option>`).join("");
   const peopleOptions = (ps, sel) => ps.map(p => `<option value="${p.id}" ${+sel === p.id ? "selected" : ""}>${esc(p.name)}</option>`).join("");
   const sure = (btn, fn) => { if (!btn.dataset.sure) { btn.dataset.sure = 1; btn.dataset.t = btn.textContent; btn.textContent = "Tap again"; setTimeout(() => { delete btn.dataset.sure; btn.textContent = btn.dataset.t; }, 3000); return; } fn(); };
@@ -994,7 +1022,16 @@
             const adm = L && L.sent_admin ? " A court email for it is waiting for another attorney — sent to your firm admin." : "";
             toast(L && b.cause_no ? `Saved — cause # ${r.case.cause_no}. ${att || (adm ? "" : "No court emails were waiting for it.")}${adm}` : att || adm ? `Saved. ${att}${adm}` : "Saved");
             caseHub(c.id);
-          } catch (x) { er.textContent = x.message; save.disabled = false; }
+          } catch (x) { er.textContent = x.message; save.disabled = false;
+            // the number is on another case this attorney may merge (often the one the court email made): bring it into this case here
+            const o = x.data && x.data.code === "CAUSE_TAKEN" && x.data.other;
+            if (o && o.can_merge) { const rest = { ...b }; delete rest.cause_no; delete rest.county;
+              er.insertAdjacentHTML("beforeend", `<p class="mute" style="margin:6px 0 8px;font-weight:400;color:var(--ink)">${o.style ? `It's <b>${esc(o.style)}</b>. ` : ""}It's likely the case the court email made. Bring it into this case: its court emails, dates and notes move here, this case takes cause # ${esc(b.cause_no || curCause)} and ${esc(o.county)} County, and that one is closed as merged.</p><button type="button" class="btn" id="edMg" style="min-height:44px">Bring that case into this one…</button>`);
+              warn.innerHTML = ""; const mg = sh.querySelector("#edMg"); mg.scrollIntoView({ block: "nearest" });   // the offer in view on phones
+              mg.onclick = () => mergeSheet(o.id, c.id, async () => {
+                if (Object.keys(rest).length) { try { await api(`/api/cases/${c.id}`, { method: "PATCH", body: rest }); } catch (y) { toast(y.message, true); } }
+              }); }
+          }
         };
         if (focus === "cause") { const el = sh.querySelector("#edCause"); el.focus(); el.scrollIntoView({ block: "center" }); }
       });
@@ -1004,23 +1041,7 @@
     // Merge duplicate: pick the case to keep, see what moves, then merge (admin or this case's lead attorney)
     if ($("#mgGo")) $("#mgGo").onclick = () => pickCase({ title: "Merge into which case?", not: c.id,
       note: `Everything on <b>${esc(c.style || "this case")}</b> moves to the case you pick. This case is then closed and kept as a record.`,
-      onPick: async (t, sh) => {
-        const pv = await api(`/api/cases/${c.id}/merge-preview?into=${t.id}`);
-        sh.innerHTML = `<div class="sh"><h2>Merge these cases?</h2><button type="button" class="iconb" id="shX" aria-label="Close">${ic("close", 20, 2)}</button></div>
-          <p style="margin:0;overflow-wrap:anywhere">Move everything from <b>${esc(pv.source.label)}</b> into <b>${esc(pv.target.label)}</b>.</p>
-          ${pv.items.length ? `<ul class="mgsum">${pv.items.map(i => `<li>${esc(i.name)}: ${i.n}</li>`).join("")}</ul>` : `<p class="mute">Nothing on this case yet besides its details.</p>`}
-          ${pv.cause_moves ? `<p style="margin:6px 0">Cause # <b>${esc(pv.cause_moves)}</b> moves to ${esc(pv.target.label)}, so later court emails go there.</p>` : ""}
-          ${pv.notes ? `<p class="mute" style="margin:6px 0">This case's notes are added at the end of the other case's notes, under "Merged from …".</p>` : ""}
-          ${pv.links_off ? `<p class="mute" style="margin:6px 0">${pv.links_off} client / co-counsel link${pv.links_off === 1 ? "" : "s"} on this case will stop working. Make new ones on the other case if needed.</p>` : ""}
-          <p class="mute" style="margin:6px 0">This case is then closed ("Merged into …") and kept as a record. Both cases' Activity logs show the merge.</p>
-          <div class="err" id="mgErr" role="alert"></div>
-          <div class="mgbtns"><button type="button" class="btn" id="mgDo">Merge</button><button type="button" class="btn ghost" id="mgX">Cancel</button></div>`;
-        sh.querySelector("#shX").onclick = closeSheet; sh.querySelector("#mgX").onclick = closeSheet;
-        const go = sh.querySelector("#mgDo"); go.focus();
-        go.onclick = async () => { go.disabled = true;
-          try { await api(`/api/cases/${c.id}/merge`, { method: "POST", body: { into: t.id } }); closeSheet(); caseCache = null; toast("Merged"); caseHub(t.id); }
-          catch (e) { sh.querySelector("#mgErr").textContent = e.message; go.disabled = false; } };
-      } });
+      onPick: t => mergeSheet(c.id, t.id) });
     // the court shows the case final, but it stays open (an appeal, a motion for new trial): an admin dismisses the flag, with the reason
     if ($("#readyNo")) { const f = $("#rdForm"), why = $("#rdWhy"), okW = () => why.value.replace(/\s+/g, " ").trim().length >= 10;
       $("#readyNo").onclick = () => { f.hidden = !f.hidden; $("#readyNo").setAttribute("aria-expanded", String(!f.hidden)); if (!f.hidden) why.focus(); };

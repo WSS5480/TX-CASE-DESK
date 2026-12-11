@@ -34,7 +34,7 @@ const fakeCause = v => /^(PRE|MERGED)(-|\d|$)/.test(normCause(v).replace(/[\s_.]
 // key is the firm + number (not the county), so Link, a typed number and Add case on the same number always queue in one line.
 const causeLock = (db, firmId, _county, cause) => db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`tcd-cause|${firmId}|${up(cause)}`]);
 async function causeTaken(db, firmId, county, cause, notId = 0) {
-  return (await db.query("SELECT id, style, cause_no, user_id FROM cases WHERE firm_id=$1 AND id<>$2 AND lower(county)=lower($3) AND upper(cause_no)=upper($4) LIMIT 1", [firmId, notId || 0, county, cause])).rows[0] || null;
+  return (await db.query("SELECT id, style, cause_no, user_id, county, stage, merged_into FROM cases WHERE firm_id=$1 AND id<>$2 AND lower(county)=lower($3) AND upper(cause_no)=upper($4) LIMIT 1", [firmId, notId || 0, county, cause])).rows[0] || null;
 }
 // insert a case (cols / vals) under the lock; returns the row, or { taken } when the number is already on a case in that county
 // user (the person adding it): their own court emails / Today questions waiting on this number come to the new case in the same
@@ -393,15 +393,16 @@ async function mergeCheck(user, srcId, tgtId, db) {
   if (src.stage === "Closed" || tgt.stage === "Closed") throw err(400, "Closed cases can't be merged. A firm admin can reopen it first.");
   if (src.merged_into || tgt.merged_into) throw err(400, "That case was already merged.");
   const causeMoves = !isPre(src.cause_no) && isPre(tgt.cause_no);
-  // the court's cause # belongs to its county: it only moves to a case in the same county. Otherwise merge the other way (the
-  // case with the cause # keeps it and its county) — safer than silently changing the other case's county (Dec 9 review).
-  if (causeMoves && lc(src.county) !== lc(tgt.county)) throw err(409, `These cases are in different counties (${src.county} and ${tgt.county}). Cause # ${src.cause_no} belongs to ${src.county} County, so merge the other way: open "${label(tgt)}" and merge it into this case.`, { code: "COUNTY_DIFFERS" });
-  if (causeMoves) { const o = (await (db || { query: q }).query("SELECT 1 FROM cases WHERE firm_id=$1 AND county=$2 AND upper(cause_no)=$3 AND id NOT IN ($4,$5)", [user.firm_id, tgt.county, up(src.cause_no), src.id, tgt.id])).rowCount;
-    if (o) throw err(409, `Another case in ${tgt.county} County already has cause # ${src.cause_no}.`); }
-  return { src, tgt, causeMoves };
+  // the court's cause # belongs to its county. The case it moves to has no court cause # yet, so its county was the attorney's
+  // guess: it moves to the court's county with the number (Dec 11, 2026 — Steve: a Harris case not filed yet couldn't take the
+  // Bexar cause # the court email brought; Merge refused both ways). The merge preview says so before anything moves.
+  const countyMoves = causeMoves && lc(src.county) !== lc(tgt.county);
+  if (causeMoves) { const o = (await (db || { query: q }).query("SELECT 1 FROM cases WHERE firm_id=$1 AND lower(county)=lower($2) AND upper(cause_no)=$3 AND id NOT IN ($4,$5)", [user.firm_id, src.county, up(src.cause_no), src.id, tgt.id])).rowCount;
+    if (o) throw err(409, `Another case in ${src.county} County already has cause # ${src.cause_no}.`); }
+  return { src, tgt, causeMoves, countyMoves };
 }
 async function mergePreview(user, srcId, tgtId) {
-  const { src, tgt, causeMoves } = await mergeCheck(user, srcId, tgtId, null);
+  const { src, tgt, causeMoves, countyMoves } = await mergeCheck(user, srcId, tgtId, null);
   const law = user.role !== "paralegal", items = [];
   for (const [t, name, money] of MOVE) { if (money && !law) continue; const n = (await q(`SELECT count(*)::int n FROM ${t} WHERE case_id=$1`, [src.id])).rows[0].n; if (n) items.push({ name, n }); }
   const people = (await q("SELECT count(*)::int n FROM case_contacts WHERE case_id=$1", [src.id])).rows[0].n; if (people) items.push({ name: "People", n: people });
@@ -411,7 +412,7 @@ async function mergePreview(user, srcId, tgtId) {
   if (emails) items.push({ name: "Court emails", n: emails });
   const links = (await q("SELECT count(*)::int n FROM case_links WHERE case_id=$1 AND revoked_at IS NULL", [src.id])).rows[0].n;
   return { source: { id: src.id, label: label(src), cause_no: isPre(src.cause_no) ? null : src.cause_no }, target: { id: tgt.id, label: label(tgt), cause_no: isPre(tgt.cause_no) ? null : tgt.cause_no },
-    items, cause_moves: causeMoves ? src.cause_no : null, links_off: links, notes: !!String(src.notes || "").trim() };
+    items, cause_moves: causeMoves ? src.cause_no : null, county_moves: countyMoves ? { from: tgt.county, to: src.county } : null, links_off: links, notes: !!String(src.notes || "").trim() };
 }
 async function merge(req, srcId, tgtId, audit) {
   const user = req.user, F = user.firm_id;
@@ -420,7 +421,7 @@ async function merge(req, srcId, tgtId, audit) {
     await db.query("BEGIN"); await db.query("SELECT set_config('tcd.uid', $1, true)", [String(user.id)]);
     // lock both, lower id first (two merges at once can't deadlock)
     await db.query("SELECT id FROM cases WHERE id = ANY($1::int[]) AND firm_id=$2 ORDER BY id FOR UPDATE", [[+srcId || 0, +tgtId || 0], F]);
-    const { src, tgt, causeMoves } = await mergeCheck(user, srcId, tgtId, db);
+    const { src, tgt, causeMoves, countyMoves } = await mergeCheck(user, srcId, tgtId, db);
     const moved = {};
     for (const [t, name] of MOVE) { const r = await db.query(`UPDATE ${t} SET case_id=$2 WHERE case_id=$1`, [src.id, tgt.id]); if (r.rowCount) moved[name] = r.rowCount; }
     // people and team: dedupe; the source's lead attorney joins the target's team so they keep seeing their work
@@ -447,6 +448,7 @@ async function merge(req, srcId, tgtId, audit) {
     const html = v => { const t = String(v || "").trim(); if (!t) return ""; return rt.isRich(t) ? rt.cleanNotes(t) : t.split(/\n{2,}/).map(par => `<p>${esc(par).replace(/\n/g, "<br>")}</p>`).join(""); };
     const notes = String(src.notes || "").trim() ? `${html(tgt.notes)}<p><b>Merged from ${esc(label(src))} on ${esc(when)} by ${esc(user.name)}</b></p>${html(src.notes)}` : tgt.notes;
     if (causeMoves) await db.query("UPDATE cases SET cause_no=$2 WHERE id=$1", [src.id, `MERGED-${src.id}-${src.cause_no}`.slice(0, 500)]);
+    if (countyMoves) await db.query("UPDATE cases SET county=$2 WHERE id=$1", [tgt.id, src.county]);   // logged in case_changes by the trigger
     await db.query(`UPDATE cases t SET notes=$3, cause_no=CASE WHEN $4 THEN $5 ELSE t.cause_no END,
         court=COALESCE(NULLIF(t.court,''), $6), style=COALESCE(NULLIF(t.style,''), $7), filed_date=COALESCE(t.filed_date, $8), case_type=COALESCE(NULLIF(t.case_type,''), $9),
         status=COALESCE(NULLIF(t.status,''), $10), next_setting=COALESCE(NULLIF(t.next_setting,''), $11), issues=COALESCE(NULLIF(t.issues,''), $12),
@@ -463,7 +465,7 @@ async function merge(req, srcId, tgtId, audit) {
     const summary = Object.entries(moved).map(([k, v]) => `${k}: ${v}`).join(", ");
     out = { ok: true, target_id: tgt.id, moved, cause_moved: causeMoves ? src.cause_no : null, links_off: off.length };
     await audit(req, "case_merged", { case: src.id, dir: "out", other: tgt.id, label: tl, summary });
-    await audit(req, "case_merged", { case: tgt.id, dir: "in", other: src.id, label: label(src), summary: summary + (causeMoves ? ` · Cause # ${src.cause_no} moved here` : "") });
+    await audit(req, "case_merged", { case: tgt.id, dir: "in", other: src.id, label: label(src), summary: summary + (causeMoves ? ` · Cause # ${src.cause_no} moved here` : "") + (countyMoves ? ` · County: ${tgt.county} → ${src.county}` : "") });
     for (const l of off) await audit(req, "link_revoked", { case_id: src.id, link_id: l.id, kind: l.kind, name: l.name, why: "case merged into another case" });
   } catch (x) { await db.query("ROLLBACK").catch(() => {}); throw x; }
   finally { db.release(); }

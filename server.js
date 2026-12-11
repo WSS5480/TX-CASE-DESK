@@ -696,7 +696,9 @@ app.patch("/api/cases/:id", requireAuth, wrap(async (req, res) => {
           const other = await CL.causeTaken(cl, req.user.firm_id, nco, nc, cur.id);
           if (other) { const op = [other.id, req.user.firm_id];
             const sees = (await cl.query(`SELECT 1 FROM cases c WHERE c.id=$1 AND c.firm_id=$2 AND ${access.caseCond(req.user, "c", op)}`, op)).rowCount;
-            throw refuse(409, sees ? { error: `Another case in ${nco} County already has cause # ${nc} — use Merge on one of them.`, code: "CAUSE_TAKEN" }
+            // the case the attorney can open: offer to bring it into this one right here (Dec 11, 2026) when they may merge it
+            const canMerge = sees && isPreNo(cur.cause_no) && (req.user.role === "admin" || other.user_id === req.user.id) && !other.merged_into && other.stage !== "Closed" && cur.stage !== "Closed";   // only a case not filed yet can take the other's cause # (merge moves it only then)
+            throw refuse(409, sees ? { error: `Another case in ${nco} County already has cause # ${nc}.`, code: "CAUSE_TAKEN", other: { id: other.id, style: other.style || null, county: other.county, can_merge: !!canMerge } }
               : { error: `Another attorney's case already has cause # ${nc}. Ask a firm admin to merge.`, code: "CAUSE_TAKEN_OTHER" }); } }
         if (nc !== cur.cause_no) c.cause_no = nc;
         if (nco !== cur.county) c.county = nco;
